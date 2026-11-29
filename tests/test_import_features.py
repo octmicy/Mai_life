@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import tempfile
 import unittest
@@ -398,6 +399,110 @@ class ScheduleTemplateTests(unittest.IsolatedAsyncioTestCase):
 
 
 # ==================== 4. 前端契约（静态文本，不开浏览器） ====================
+
+
+# ==================== 6. 宿主 action 参数校验兼容回归（v1.27.x） ====================
+
+
+class HostActionContractTests(unittest.TestCase):
+    """宿主 webui action 参数校验兼容回归。
+
+    背景：宿主 Parameter.accepts() 对 object 参数要求"值的所有键必须在声明的 properties 里"
+    （maibot 1.3.19 webui_schema.py，1.4.5 同款）。v1.27.0 的 schedule_template_save 曾因
+    只声明 {"type":"object"} 未声明 properties 而被拒：'参数不符合声明: template'，
+    且单测直接调插件方法绕过了宿主校验导致漏检。
+    本用例复刻 1.3.19 的 accepts/validate_args 核心逻辑，用真实编辑器载荷驱动
+    webui.json 的声明，保证声明与载荷永远一致；另有 V11417 的真实宿主精确校验兜底。
+    """
+
+    def _declaration(self) -> dict:
+        return json.loads((Path(PLUGIN_DIR) / "webui.json").read_text(encoding="utf-8-sig"))
+
+    # —— 复刻自 maibot 1.3.19 src/plugin_runtime/webui_schema.py（accepts/validate_args 核心）——
+    def _accepts(self, parameter: dict, value) -> bool:
+        ptype = parameter.get("type")
+        if ptype == "array":
+            items = parameter.get("items")
+            return (isinstance(value, list)
+                    and len(value) <= int(parameter.get("max_items", 1000))
+                    and items is not None
+                    and all(self._accepts(items, item) for item in value))
+        if ptype == "object":
+            props = parameter.get("properties") or {}
+            if not isinstance(value, dict):
+                return False
+            if set(value.keys()) - set(props.keys()):
+                return False
+            return all((name in value and self._accepts(props[name], value[name]))
+                       or (name not in value and not parameter.get("required", False))
+                       for name, spec in props.items())
+        expected = {"string": isinstance(value, str), "integer": type(value) is int,
+                    "number": type(value) in (int, float), "boolean": type(value) is bool}[ptype]
+        if not expected or (parameter.get("choices") and value not in parameter["choices"]):
+            return False
+        if isinstance(value, str):
+            return len(value) <= int(parameter.get("max_length", 4000))
+        return True
+
+    def _validate_args(self, binding: dict, args: dict) -> None:
+        for name in args:
+            if name not in (binding.get("parameters") or {}):
+                raise AssertionError(f"未声明的参数: {name}")
+        for name, parameter in (binding.get("parameters") or {}).items():
+            if name not in args:
+                if parameter.get("required"):
+                    raise ValueError(f"缺少参数: {name}")
+            elif not self._accepts(parameter, args[name]):
+                raise ValueError(f"参数不符合声明: {name}")
+
+    def _save_binding(self) -> dict:
+        life = next(p for p in self._declaration()["pages"] if p["id"] == "life")
+        return life["actions"]["schedule_template_save"]
+
+    @staticmethod
+    def _editor_node() -> dict:
+        return {"start": "09:00", "end": "10:00", "kind": "leisure", "summary": "画水彩",
+                "location": "书桌前", "energy_load": 0.0, "shareability": 0.3,
+                "time_fixed": True, "content_fixed": False}
+
+    def test_save_payload_passes_host_validation(self):
+        binding = self._save_binding()
+        payload = {"template": {"workday": [self._editor_node()],
+                                "weekend": [dict(self._editor_node(), start="10:00", end="11:00")]}}
+        self._validate_args(binding, payload)  # 不抛即通过
+
+    def test_template_parameter_declares_nested_properties(self):
+        param = self._save_binding()["parameters"]["template"]
+        self.assertEqual(param.get("type"), "object")
+        props = param.get("properties") or {}
+        self.assertEqual(set(props.keys()), {"workday", "weekend"})
+        for section in ("workday", "weekend"):
+            spec = props[section]
+            self.assertEqual(spec.get("type"), "array")
+            items = spec.get("items") or {}
+            self.assertEqual(items.get("type"), "object")
+            self.assertEqual(set((items.get("properties") or {}).keys()),
+                             {"start", "end", "kind", "summary", "location",
+                              "energy_load", "shareability", "time_fixed", "content_fixed"})
+
+    def test_undeclared_object_properties_were_the_regression(self):
+        """回归锚点：旧声明（无 properties）拒绝任何非空 template——修复前正是这个症状。"""
+        legacy_binding = {"parameters": {"template": {"type": "object", "required": True}}}
+        with self.assertRaises(ValueError) as ctx:
+            self._validate_args(legacy_binding, {"template": {"workday": [self._editor_node()]}})
+        self.assertIn("template", str(ctx.exception))
+
+    def test_all_object_and_array_parameters_declare_structure(self):
+        """全页面扫描：object 必须带 properties、array 必须带 items（宿主声明期即强制）。"""
+        for page in self._declaration()["pages"]:
+            for name, binding in (page.get("actions") or {}).items():
+                for pname, param in (binding.get("parameters") or {}).items():
+                    if param.get("type") == "object":
+                        self.assertTrue(param.get("properties"),
+                                        f"{page['id']}.{name}.{pname} object 缺 properties")
+                    if param.get("type") == "array":
+                        self.assertTrue(param.get("items"),
+                                        f"{page['id']}.{name}.{pname} array 缺 items")
 
 
 class ImportFrontendContractTests(unittest.TestCase):

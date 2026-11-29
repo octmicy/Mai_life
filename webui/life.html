@@ -1802,6 +1802,30 @@
     document.getElementById('tpl-json-area').value = await file.text();
     e.target.value = '';
   });
+  // v1.27.x：宿主对 object 参数校验"值的所有键必须在声明里"，用户手写 JSON 可能带
+  // 额外字段——载入前归一到 9 个标准字段并做类型矫正，多余键丢弃。
+  function sanitizeNode(raw) {
+    const n = (raw && typeof raw === 'object') ? raw : {};
+    const str = (v, fallback) => (typeof v === 'string' ? v : (v == null ? fallback : String(v)));
+    const num = (v, fallback) => { const x = Number(v); return Number.isFinite(x) ? x : fallback; };
+    return {
+      start: str(n.start, '09:00'),
+      end: str(n.end, '10:00'),
+      kind: str(n.kind, 'leisure'),
+      summary: str(n.summary, ''),
+      location: str(n.location, '家里'),
+      energy_load: num(n.energy_load, 0),
+      shareability: num(n.shareability, 0.3),
+      time_fixed: n.time_fixed === true,
+      content_fixed: n.content_fixed === true,
+    };
+  }
+  function sanitizeTemplate(parsed) {
+    return {
+      workday: (Array.isArray(parsed?.workday) ? parsed.workday : []).map(sanitizeNode),
+      weekend: (Array.isArray(parsed?.weekend) ? parsed.weekend : []).map(sanitizeNode),
+    };
+  }
   document.getElementById('btn-tpl-apply-json').addEventListener('click', () => {
     const msg = document.getElementById('tpl-save-msg');
     try {
@@ -1809,8 +1833,8 @@
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.workday) || !Array.isArray(parsed.weekend)) {
         throw new Error('顶层必须是 {workday:[...],weekend:[...]}');
       }
-      state.template = parsed;
-      msg.style.color = '#15803d'; msg.textContent = 'JSON 已载入编辑器，点「保存模板」生效。';
+      state.template = sanitizeTemplate(parsed);
+      msg.style.color = '#15803d'; msg.textContent = 'JSON 已载入编辑器（仅保留 9 个标准字段），点「保存模板」生效。';
       renderTemplate();
     } catch (err) { msg.style.color = '#b91c1c'; msg.textContent = 'JSON 解析失败：' + (err?.message || err); }
   });

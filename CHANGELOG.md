@@ -1,5 +1,12 @@
 # 更新日志
 
+## [1.27.1] - 2026-11-29
+
+### 修复
+
+- **日程模板 WebUI 保存必失败（'参数不符合声明: template'）**：宿主 `Parameter.accepts()` 对 object 参数要求"值的所有键必须在声明的 properties 里"（1.3.19/1.4.5 同款），而 `schedule_template_save` 只声明了 `{"type":"object"}` 未声明 `properties`——任何非空模板都在宿主校验层被拒。补全嵌套声明（workday/weekend 两个数组 + 9 字段节点结构）；「应用 JSON」载入前归一到 9 个标准字段并做类型矫正（多余键会被宿主拒绝）。测试盲区修复：新增宿主兼容回归（复刻校验逻辑常驻 + 真实宿主 `APIBinding.validate_args` 精确校验，并锚定旧声明必拒的回归症状）。已用 maibot 1.3.19 官方包的真实校验器实测通过。
+- **麦麦绘图 v2.3.0+ 联动失效（参考图直发不再出图）**：drawpic 2.3.0 移除旧版联动 API 及版本后缀，`drawpic_submit_v2`/`drawpic_request_v2` 改为 `drawpic_submit`/`drawpic_request`（版本统一 "1"，无需传 version）。两处调用改名；查询回执解析适配新契约——成功直接返回任务快照（无 accepted/record 包装），找不到返回 `REQUEST_NOT_FOUND` 结构化错误；其余错误与传输异常仍保守视为"存在"（宁可少画不多画）。drawpic <2.3.0 时日志提示升级。工具名（draw/edit_image 等）与插件 ID 未变，常规绘图不受影响。
+
 ## [1.27.0] - 2026-11-14
 
 ### 新增

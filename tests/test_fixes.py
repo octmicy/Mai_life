@@ -3447,10 +3447,12 @@ class V11411GuideNoteTests(unittest.IsolatedAsyncioTestCase):
         calls: list[tuple[str, dict]] = []
         async def _route(api_name, *, version="", **kwargs):
             calls.append((api_name, kwargs))
-            if api_name == "maimai-drawpic-plugin.drawpic_submit_v2":
+            if api_name == "maimai-drawpic-plugin.drawpic_submit":
                 raise RuntimeError("提交结果未知（模拟 RPC 超时）")   # 结果未知 ≠ 未受理
-            if api_name == "maimai-drawpic-plugin.drawpic_request_v2":
-                return {"accepted": True, "record": {"task_id": "t-1", "status": "pending"}}
+            if api_name == "maimai-drawpic-plugin.drawpic_request":
+                # drawpic 2.3.0+：成功直接返回任务快照（无 accepted/record 包装）。
+                return {"task_id": "t-1", "request_id": kwargs.get("request_id"),
+                        "status": "pending", "error": None}
             raise AssertionError(f"未预期的 API 调用: {api_name}")
         plugin.ctx.api = _NS(call=_route)
 
@@ -3470,7 +3472,7 @@ class V11411GuideNoteTests(unittest.IsolatedAsyncioTestCase):
         note2 = plugin._moment_guide_note(session, payload, None, False, kwargs)
         self.assertEqual(note2, "")                  # 未确认期间不注入生成相关提示
         for _ in range(5): await asyncio.sleep(0)
-        self.assertEqual(calls[1][0], "maimai-drawpic-plugin.drawpic_request_v2")
+        self.assertEqual(calls[1][0], "maimai-drawpic-plugin.drawpic_request")
         self.assertNotIn(session, plugin._persona_ref_request)  # 查询后登记清除
 
         # 查询确认从未受理 → resolver 设当日 fail 标记；下一次触发回退 draw 引导（不重画）。
@@ -3486,8 +3488,9 @@ class V11411GuideNoteTests(unittest.IsolatedAsyncioTestCase):
         _rewind_moment_clock(plugin, "10001", MOMENT_HINT_COOLDOWN_HOURS * 3600 + 300)
         self._armed(plugin, "photo")
         async def _reject(api_name, *, version="", **kwargs):
-            if api_name.endswith("drawpic_submit_v2"):
-                return {"accepted": False, "error": {"code": "INVALID_REQUEST"}}
+            if api_name.endswith("drawpic_submit"):
+                return {"accepted": False, "task_id": None, "status": "not_accepted",
+                        "error": {"code": "INVALID_REQUEST"}}
             raise AssertionError("被拒阶段不应有其他调用")
         plugin.ctx.api = _NS(call=_reject)
         note4 = plugin._moment_guide_note(session, payload, None, False, kwargs)
@@ -6444,12 +6447,20 @@ class V11417WebuiProtocolV2Tests(unittest.TestCase):
     """
 
     def _host_root(self) -> Path | None:
+        """返回包含 src/plugin_runtime/webui_schema.py 的宿主根目录。
+
+        兼容两种布局：直装（modules/MaiBot/src）与 onekey 环境
+        （modules/MaiBot/.onekey/environments/<uuid>/Lib/site-packages/src，v1.27.x 探测扩展）。
+        """
         candidates = []
         env = os.environ.get("MAIBOT_HOST_DIR")
         if env:
             candidates.append(Path(env))
-        candidates.extend(sorted(Path.home().glob(
-            "AppData/Roaming/MaiBotOneKeyDesktop/*/modules/MaiBot")))
+        hosts = sorted(Path.home().glob(
+            "AppData/Roaming/MaiBotOneKeyDesktop/*/modules/MaiBot"))
+        for host in hosts:
+            candidates.extend(sorted(host.glob(".onekey/environments/*/Lib/site-packages")))
+            candidates.append(host)
         for literal in (Path("D:/MaiBot"), Path("C:/MaiBot")):
             if literal.is_dir():
                 candidates.append(literal)
@@ -6483,6 +6494,36 @@ class V11417WebuiProtocolV2Tests(unittest.TestCase):
             self.assertEqual(page.mode, "custom")
             self.assertTrue(page.document.strip())
             self.assertEqual(len(page.document_revision), 64)
+
+    def test_schedule_template_save_args_pass_host_validate(self):
+        """v1.27.x 宿主兼容回归：用真实宿主的 APIBinding.validate_args 校验模板保存载荷。
+
+        背景：accepts() 对 object 参数要求"值的所有键必须在声明的 properties 里"
+        （1.3.19/1.4.5 同款）。曾因声明缺 properties 导致真实 UI 保存必失败
+        '参数不符合声明: template'，而单测直接调插件方法绕过了宿主校验。
+        """
+        root = self._host_root()
+        if root is None:
+            self.skipTest("本机未探测到 MaiBot 宿主，跳过真实宿主校验")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "mai_host_webui_schema_validate", root / "src/plugin_runtime/webui_schema.py")
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            self.skipTest(f"宿主 schema 加载失败: {exc}")
+        life = next(p for p in json.loads((Path(__file__).parents[1] / "webui.json").read_text(
+            encoding="utf-8-sig"))["pages"] if p["id"] == "life")
+        binding = module.APIBinding(**life["actions"]["schedule_template_save"])
+        node = {"start": "09:00", "end": "10:00", "kind": "leisure", "summary": "画水彩",
+                "location": "书桌前", "energy_load": 0.0, "shareability": 0.3,
+                "time_fixed": True, "content_fixed": False}
+        binding.validate_args({"template": {"workday": [node], "weekend": [node]}})  # 不抛即通过
+        # 旧症状回归锚点：带未知键的节点必须仍被宿主拒绝（防声明放宽为无结构透传）。
+        with self.assertRaises(ValueError):
+            binding.validate_args({"template": {"workday": [dict(node, extra_field=1)],
+                                                "weekend": [node]}})
 
 
 if __name__ == "__main__":

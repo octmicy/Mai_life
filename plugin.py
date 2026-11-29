@@ -1,4 +1,4 @@
-"""Mai_life v1.27.0 插件入口。"""
+"""Mai_life v1.27.1 插件入口。"""
 from __future__ import annotations
 
 from datetime import date,datetime,timedelta,timezone
@@ -53,18 +53,22 @@ _SLEEP_PHASE_ZH={"awake":"清醒","woken":"被叫醒","falling_asleep":"入睡�
 _SCHEDULE_KIND_ZH={"meal":"用餐","work":"工作","study":"学习","travel":"出行",
                    "leisure":"闲暇","sleep":"睡眠","nap":"午休","rest":"休息"}
 
-# ===== 麦麦绘图联动（v1.14.11；Tool 通道，按 drawpic 2.1.1 契约核对）=====
+# ===== 麦麦绘图联动（v1.14.11；Tool 通道，按 drawpic 2.3.x 契约核对）=====
 # 联动形态：检测对话中的"生活分享时刻"，在 Planner 决策前注入一次性引导，
 # 由 LLM 自主决定是否调用「麦麦绘图」插件的 draw 工具。
-# 注意：drawpic 2.1.1 已暴露 16 个 public @API（interfaces/api/ 下 integration/tasks_v2/
-# preferences 三模块，调用方只需 api.call，本 manifest 早已声明），代码级调用可行；
-# 本联动刻意只走 Tool 通道——注入即时、零 RPC、失败由 drawpic 直发会话通知，
+# 注意：drawpic 2.3.0 起统一为 17 个 public @API 并移除旧版接口与版本后缀
+# （drawpic_submit_v2/drawpic_request_v2 已删除，调用方只需 api.call，本 manifest 早已声明）；
+# 工具名（draw/edit_image/draw_status/draw_styles/styled_draw）与插件 ID 未变。
+# 本联动刻意只走 Tool 通道 + 参考图直发两个 RPC——注入即时、失败由 drawpic 直发会话通知，
 # 不把自己改造成 drawpic 的重型客户端（提交/轮询/取图/授权映射全链路）。
 DRAWPIC_PLUGIN_ID="maimai-drawpic-plugin"
-DRAWPIC_DRAW_TOOL="draw"                # drawpic @Tool 注册名（interfaces/tools/drawing.py:15-22）
-DRAWPIC_EDIT_TOOL="edit_image"          # drawpic 图生图 @Tool 注册名（interfaces/tools/drawing.py:65-75），Issue #11 L1
-DRAWPIC_DRAW_STATUS_TOOL="draw_status"  # drawpic @Tool 注册名（interfaces/tools/status.py:12-16），仅文案/测试引用
+DRAWPIC_DRAW_TOOL="draw"                # drawpic @Tool 注册名（src/maimai_drawpic/interfaces/tools/drawing.py）
+DRAWPIC_EDIT_TOOL="edit_image"          # drawpic 图生图 @Tool 注册名，Issue #11 L1
+DRAWPIC_DRAW_STATUS_TOOL="draw_status"  # drawpic @Tool 注册名，仅文案/测试引用
 _DRAWPIC_GENERATION_TOOLS={DRAWPIC_DRAW_TOOL,DRAWPIC_EDIT_TOOL,"styled_draw"}
+_DRAWPIC_SUBMIT_API=f"{DRAWPIC_PLUGIN_ID}.drawpic_submit"    # 2.3.0+ 高级提交（原 drawpic_submit_v2）
+_DRAWPIC_REQUEST_API=f"{DRAWPIC_PLUGIN_ID}.drawpic_request"  # 2.3.0+ 按 request_id 只读找回（原 drawpic_request_v2）
+_DRAWPIC_MIN_VERSION="2.3.0"  # 参考图直发所需的最低版本；更早版本无统一 API
 # 强信号：明确的拍照/分享意图，直接引导。
 _MOMENT_PHOTO_RE=re.compile(r"拍[个张]?照|拍[一二三两]张|照片|自拍|随手拍|拍给你|给你看看?|发给你看|晒一?晒|再拍")
 # 弱信号：日常话题词，需快速模型确认后才引导（无模型时丢弃）。
@@ -775,13 +779,15 @@ class MaiLifePlugin(MaiBotPlugin):
             self._persona_ref_request.pop(session_id,None)  # 确认从未受理：允许重新提交
         request_id=f"refdraw-{uuid.uuid4().hex[:24]}"
         try:
-            response=await self.ctx.api.call("maimai-drawpic-plugin.drawpic_submit_v2",version="2",
+            # drawpic 2.3.0+：统一 API 名 drawpic_submit，SDK 元数据版本固定 "1"，无需传 version。
+            response=await self.ctx.api.call(_DRAWPIC_SUBMIT_API,
                                              prompt=prompt,stream_id=session_id,source_images=images,
                                              task_type="edit_image",request_id=request_id)
         except Exception as exc:
             # RPC 结果未知 ≠ 未受理：登记未确认状态供下轮查询，不当场判定失败。
+            self.ctx.logger.warning(f"[MaiLife] 参考图直发调用结果未知（已登记待查询）: {exc}；"
+                                    f"若日志持续出现，请确认麦麦绘图 ≥{_DRAWPIC_MIN_VERSION}")
             if day:self._persona_ref_request[session_id]={"day":day,"request_id":request_id,"state":"unconfirmed"}
-            self.ctx.logger.warning(f"[MaiLife] 参考图直发调用结果未知（已登记待查询）: {exc}")
             return False
         ok=bool(isinstance(response,dict) and response.get("accepted") is True
                 and isinstance(response.get("task_id"),str) and response["task_id"].strip())
@@ -797,15 +803,23 @@ class MaiLifePlugin(MaiBotPlugin):
         return ok
 
     async def _query_persona_ref_request(self,request_id:str)->bool:
-        """按 request_id 查询原提交：True=记录存在（已受理、状态未知）；False=确认不存在（可安全重试）。
+        """按 request_id 查询原提交：True=记录存在（已受理、状态未知）；False=确认不在保留期（可走当日回退）。
+
+        drawpic 2.3.0+：成功直接返回任务快照（无 accepted/record 包装）；找不到返回
+        REQUEST_NOT_FOUND 结构化错误。官方文档明确"不能据此认定从未受理"（记录可能已淘汰），
+        但本函数的 False 只会触发当日回退文字引导、不会立即重画，语义安全。
         查询接口自身失败按「存在」处理——宁可少画一次，不多画一张。"""
         if not request_id:return True
         try:
-            response=await self.ctx.api.call("maimai-drawpic-plugin.drawpic_request_v2",version="2",
-                                             request_id=request_id)
+            response=await self.ctx.api.call(_DRAWPIC_REQUEST_API,request_id=request_id)
         except Exception:
             return True  # 查询失败按存在处理，避免重复创建任务
-        return bool(isinstance(response,dict) and response.get("accepted") is True and response.get("record"))
+        if not isinstance(response,dict):return True
+        error=response.get("error")
+        if isinstance(error,dict):
+            # REQUEST_NOT_FOUND：保留期内无此键（其余错误一律保守视为存在）。
+            return str(error.get("code") or "")!="REQUEST_NOT_FOUND"
+        return bool(response.get("task_id"))
 
     async def _submit_persona_ref_for_turn(
         self,session:str,payload:dict[str,Any],day:str,turn:dict[str,Any],

@@ -159,7 +159,46 @@
           "api": "webui_schedule_template_save",
           "version": "1",
           "parameters": {
-            "template": {"type": "object", "required": true}
+            "template": {
+              "type": "object",
+              "required": true,
+              "properties": {
+                "workday": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "start": {"type": "string"},
+                      "end": {"type": "string"},
+                      "kind": {"type": "string"},
+                      "summary": {"type": "string"},
+                      "location": {"type": "string"},
+                      "energy_load": {"type": "number"},
+                      "shareability": {"type": "number"},
+                      "time_fixed": {"type": "boolean"},
+                      "content_fixed": {"type": "boolean"}
+                    }
+                  }
+                },
+                "weekend": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "start": {"type": "string"},
+                      "end": {"type": "string"},
+                      "kind": {"type": "string"},
+                      "summary": {"type": "string"},
+                      "location": {"type": "string"},
+                      "energy_load": {"type": "number"},
+                      "shareability": {"type": "number"},
+                      "time_fixed": {"type": "boolean"},
+                      "content_fixed": {"type": "boolean"}
+                    }
+                  }
+                }
+              }
+            }
           },
           "confirmation": "确认保存日程模板？保存后以后生成时生效（今天已生成的日程不变）。"
         },

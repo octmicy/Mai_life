@@ -28,6 +28,10 @@ MOOD_EVENT_RULES = {
 STATE_HISTORY_RETENTION_DAYS = 180
 
 
+class FrameworkHistoryChanged(Exception):
+    """待替换节点已有真实历史，部分重排不得覆盖。"""
+
+
 class LifeStore:
     def __init__(self, data_dir: str, *, journal_mode: str = "memory",
                  logger: Any = None) -> None:
@@ -480,6 +484,18 @@ class LifeStore:
             CREATE TABLE IF NOT EXISTS schedule_template(
               section TEXT PRIMARY KEY, nodes_json TEXT NOT NULL, updated_at REAL NOT NULL
             );
+            -- v1.28.0 日程重排（#38）：当日生成依据（天气）与自动重排计数、每次重排的结果记录。
+            CREATE TABLE IF NOT EXISTS schedule_day_meta(
+              day TEXT PRIMARY KEY, weather_text TEXT NOT NULL DEFAULT '',
+              generated_at REAL NOT NULL DEFAULT 0, replan_count INTEGER NOT NULL DEFAULT 0,
+              last_replan_at REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS schedule_replan_log(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, created_at REAL NOT NULL,
+              trigger TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+              detail TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_replan_log_day ON schedule_replan_log(day,created_at);
             """
         )
         # v1 数据库可能已经存在 users 表；只补列，不重建用户数据。
@@ -786,22 +802,44 @@ class LifeStore:
                 result.append(data)
             return result
 
-    # 替换日程时同步清理旧场景和机会，避免旧节点继续触发。
-    async def replace_framework(self, day: str, nodes: list[dict[str, Any]], source: str="llm") -> None:
-        """落库当日框架；source 标记生成来源（llm/fallback），供 WebUI 兜底可见化。"""
+    def _framework_history_ids(self, day: str, minute: int) -> set[str]:
+        """在持锁的连接上读取：未来预生成的场景不算历史，已消费/已结算的记录始终算。"""
+        return {row[0] for row in self.conn.execute(
+            """SELECT f.id FROM daily_framework f JOIN detailed_scenes s ON s.framework_id=f.id
+               WHERE f.day=? AND (f.start_minute<=? OR s.applied<>0)
+               UNION SELECT f.id FROM daily_framework f JOIN proactive_opportunities o ON o.framework_id=f.id
+               WHERE f.day=? AND o.consumed_at<>0""", (day,minute,day))}
+
+    async def framework_history_ids(self, day: str, minute: int) -> set[str]:
+        async with self._lock:
+            return self._framework_history_ids(day,minute)
+
+    async def replace_framework(self, day: str, nodes: list[dict[str, Any]], source: str="llm",
+                                keep_ids: Iterable[str]=(), *, replan_minute: int|None=None,
+                                completion_at: float|None=None) -> None:
+        """整日替换使用统一来源；部分重排不重写保留行，并在同一事务内复核历史。"""
         clean_source=source if source in {"llm","fallback"} else "llm"
+        kept_ids=set(keep_ids)
         async with self._lock:
             with self._tx() as conn:
-                old_ids = [r[0] for r in conn.execute("SELECT id FROM daily_framework WHERE day=?", (day,))]
-                if old_ids:
-                    marks = ",".join("?" for _ in old_ids)
-                    conn.execute(f"DELETE FROM proactive_opportunities WHERE framework_id IN ({marks})", old_ids)
-                    conn.execute(f"DELETE FROM detailed_scenes WHERE framework_id IN ({marks})", old_ids)
-                conn.execute("DELETE FROM daily_framework WHERE day=?", (day,))
+                if replan_minute is not None and self._framework_history_ids(day,replan_minute)-kept_ids:
+                    raise FrameworkHistoryChanged("待替换的节点已有场景或消费记录，原日程保持不变")
+                if completion_at is not None and conn.execute(
+                    "SELECT 1 FROM global_state WHERE id=1 AND last_updated_at>=?", (completion_at,)
+                ).fetchone():
+                    raise FrameworkHistoryChanged("状态已推进到截断时间，原日程保持不变")
+                removed=[r[0] for r in conn.execute("SELECT id FROM daily_framework WHERE day=?", (day,))
+                         if r[0] not in kept_ids]
+                if removed:
+                    marks=",".join("?" for _ in removed)
+                    conn.execute(f"DELETE FROM proactive_opportunities WHERE framework_id IN ({marks})", removed)
+                    conn.execute(f"DELETE FROM detailed_scenes WHERE framework_id IN ({marks})", removed)
+                    conn.execute(f"DELETE FROM daily_framework WHERE id IN ({marks})", removed)
                 conn.executemany(
                     """INSERT INTO daily_framework(id,day,start_minute,end_minute,kind,summary,location,energy_load,shareability,source)
                     VALUES(:id,:day,:start_minute,:end_minute,:kind,:summary,:location,:energy_load,:shareability,:source)""",
-                    [dict(node,source=clean_source) for node in nodes],
+                    [dict(n,source=n.get("source",clean_source) if replan_minute is not None else clean_source)
+                     for n in nodes if n["id"] not in kept_ids],
                 )
 
     async def get_framework(self, day: str) -> list[dict[str, Any]]:
@@ -1956,6 +1994,83 @@ class LifeStore:
         async with self._lock:
             self.conn.execute("DELETE FROM schedule_template WHERE section=?",(section,))
             self.conn.commit()
+
+    # ---- v1.28.0 日程重排（#38）：当日生成依据 / 重排记录 / 最近消息 ----
+
+    _DAY_META_COLUMNS = ("weather_text", "generated_at", "replan_count", "last_replan_at")
+
+    async def schedule_day_meta_get(self, day: str) -> dict[str, Any]:
+        """当日日程的生成依据（天气）与重排计数；没有记录时返回零值，不落库。"""
+        async with self._lock:
+            row = self.conn.execute("SELECT * FROM schedule_day_meta WHERE day=?", (day,)).fetchone()
+        if not row:
+            return {"day": day, "weather_text": "", "generated_at": 0.0, "replan_count": 0, "last_replan_at": 0.0}
+        return dict(row)
+
+    async def schedule_day_meta_set(self, day: str, **fields: Any) -> None:
+        """只更新给出的字段；行不存在时其余字段按默认值新建。"""
+        values = {name: fields[name] for name in self._DAY_META_COLUMNS if name in fields}
+        if not values:
+            return
+        async with self._lock:
+            with self._tx() as conn:
+                exists = conn.execute("SELECT 1 FROM schedule_day_meta WHERE day=?", (day,)).fetchone()
+                if exists:
+                    assignments = ",".join(f"{name}=?" for name in values)
+                    conn.execute(f"UPDATE schedule_day_meta SET {assignments} WHERE day=?", (*values.values(), day))
+                else:
+                    names = ",".join(("day", *values))
+                    marks = ",".join("?" for _ in range(len(values) + 1))
+                    conn.execute(f"INSERT INTO schedule_day_meta({names}) VALUES({marks})", (day, *values.values()))
+                if "generated_at" in values:
+                    # 每天生成日程时顺手清掉 35 天前的旧行；以调用方给的时间为准，不读墙上时钟。
+                    conn.execute("DELETE FROM schedule_day_meta WHERE max(generated_at,last_replan_at)<?",
+                                 (float(values["generated_at"]) - 35 * 86400,))
+
+    async def schedule_day_meta_bump_replan(self, day: str, now: float) -> None:
+        """自动重排成功一次：计数 +1 并记下时刻（每日上限与最小间隔都读这里）。"""
+        async with self._lock:
+            with self._tx() as conn:
+                conn.execute("INSERT OR IGNORE INTO schedule_day_meta(day) VALUES(?)", (day,))
+                conn.execute(
+                    "UPDATE schedule_day_meta SET replan_count=replan_count+1,last_replan_at=? WHERE day=?",
+                    (float(now), day),
+                )
+
+    async def schedule_replan_log_add(self, *, day: str, created_at: float, trigger: str, reason: str,
+                                      status: str, detail: str = "") -> None:
+        """记一条重排结果（成功/失败都记）；文本字段截断，只保留 30 天。"""
+        async with self._lock:
+            with self._tx() as conn:
+                conn.execute(
+                    """INSERT INTO schedule_replan_log(day,created_at,trigger,reason,status,detail)
+                      VALUES(?,?,?,?,?,?)""",
+                    (day, float(created_at), str(trigger or "")[:16], str(reason or "")[:200],
+                     str(status or "")[:16], str(detail or "")[:300]),
+                )
+                conn.execute("DELETE FROM schedule_replan_log WHERE created_at<?", (float(created_at) - 30 * 86400,))
+
+    async def schedule_replan_log_recent(self, day: str = "", limit: int = 10) -> list[dict[str, Any]]:
+        """重排记录，新→旧；day 为空串时不按天过滤。"""
+        query = "SELECT * FROM schedule_replan_log"
+        params: tuple[Any, ...] = ()
+        if day:
+            query += " WHERE day=?"
+            params = (day,)
+        async with self._lock:
+            rows = self.conn.execute(query + " ORDER BY created_at DESC,id DESC LIMIT ?",
+                                     (*params, max(1, min(100, int(limit))))).fetchall()
+        return [dict(row) for row in rows]
+
+    async def interactions_since(self, user_id: str, since: float, limit: int = 8) -> list[tuple[float, str]]:
+        """某用户 since 之后的真实消息（新→旧）：(时刻, 摘要)。不含「回应了主动消息」这类派生事件。"""
+        async with self._lock:
+            rows = self.conn.execute(
+                """SELECT created_at,content_summary FROM interaction_events
+                WHERE user_id=? AND kind='message' AND created_at>? ORDER BY created_at DESC LIMIT ?""",
+                (user_id, float(since), max(1, min(50, int(limit)))),
+            ).fetchall()
+        return [(float(row[0]), str(row[1])) for row in rows if str(row[1]).strip()]
 
     async def save_reading_note(self, item: dict[str, Any]) -> bool:
         """外部阅读联动只接收有限文字摘要和生成批注，不接受二进制字段。"""

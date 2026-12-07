@@ -368,6 +368,15 @@
     margin-top: 12px;
     padding-top: 12px;
     border-top: 1px solid var(--ml-border);
+    /* 面板对自定义页面有 30000px 高度硬上限（超过即停掉页面）：长正文一律在内部滚动。 */
+    max-height: 640px;
+    overflow-y: auto;
+  }
+  /* 列表/表格类长内容容器：同一原因做内部滚动。上限只用固定像素——vh 引用的是 iframe
+     自身视口高度（= 内容高度），会形成"越高越宽限"的正反馈抖动。 */
+  .ml-scroll {
+    max-height: 900px;
+    overflow-y: auto;
   }
 
   /* Tables & Search Input */
@@ -655,7 +664,7 @@
         <span class="ml-badge" id="dream-latest-badge">最近梦境</span>
       </div>
       <div id="dream-latest-box" style="margin-bottom:16px;"></div>
-      <div class="ml-table-wrap">
+      <div class="ml-table-wrap ml-scroll" id="dreams-table-wrap">
         <table class="ml-table">
           <thead>
             <tr>
@@ -735,8 +744,8 @@
           <button type="button" class="ml-seg-btn" data-digest-sub="raw">全文拼接文本</button>
         </div>
       </div>
-      <div id="digest-news-box"></div>
-      <div id="digest-explorations-box" class="ml-hidden"></div>
+      <div id="digest-news-box" class="ml-scroll"></div>
+      <div id="digest-explorations-box" class="ml-hidden ml-scroll"></div>
       <div id="digest-raw-box" class="ml-hidden">
         <div class="ml-reader-pane">
           <strong>新闻全文拼接</strong>
@@ -791,7 +800,7 @@
         勾选<strong>固定时段</strong>后该起止时间被锁定、模型不得挪动；
         勾选<strong>固定事项</strong>后该事项必须出现在当天日程（时段可微调）。固定节点允许天天重复，不触发重复闸门。
       </div>
-      <div id="tpl-node-list"></div>
+      <div id="tpl-node-list" class="ml-scroll"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
         <button type="button" class="ml-btn" id="btn-tpl-add">＋ 添加节点</button>
         <button type="button" class="ml-btn" id="btn-tpl-save">保存模板</button>
@@ -816,6 +825,25 @@
         保存模板默认<strong>以后生成时生效</strong>，今天已生成的日程不变。「重新生成今天」会整日替换框架（已发生的活动记录不保留）。
       </div>
       <div id="tpl-preview"></div>
+    </div>
+
+    <!-- v1.28.0（#38）：只换「现在之后」的安排，已发生的不变 -->
+    <div class="ml-card">
+      <div class="ml-card-header">
+        <h2 class="ml-card-title">重排今天剩余时间</h2>
+        <span class="ml-badge" id="replan-status">今日自动重排 —</span>
+      </div>
+      <div style="font-size:12px;color:var(--ml-muted);margin-bottom:10px;line-height:1.7;">
+        只替换<strong>现在之后</strong>的安排，已发生的不变。主人提到加班、到家、下雨等变化，或天气由晴转雨雪时，
+        麦麦会先让模型判断要不要调整（可在设置页关闭或调整次数）。这里可以写上原因手动重排。
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <input type="text" class="ml-input" id="replan-reason" maxlength="200" style="flex:1;min-width:200px;"
+               placeholder="重排原因（可留空），例如：主人到家了"/>
+        <button type="button" class="ml-btn" id="btn-replan-today">重排今天剩余安排</button>
+      </div>
+      <div id="replan-msg" style="margin-top:8px;font-size:12.5px;"></div>
+      <div id="replan-log" class="ml-scroll" style="margin-top:10px;"></div>
     </div>
   </section>
 </div>
@@ -869,12 +897,15 @@
     userSearch: '',
     selectedDiaryIdx: 0,
     selectedBookIdx: 0,
+    // 切换书籍时阅读器滚回顶部；「加载后续」/刷新同一本书时保持阅读位置。
+    readerJumpTop: false,
     loading: false,
     // v1.27.0：日程模板编辑器与书籍导入
     template: null,
     templateStatus: '',
     templateSection: 'workday',
     templatePreview: null,
+    replanLog: null,
     bookPages: {},
     importParse: null,
     importId: '',
@@ -1182,6 +1213,17 @@
   }
 
   // ==================== 4. Render Bookshelf ====================
+  // 正文在内部滚动容器里（面板有 30000px 页面高度硬上限）。重渲染前记录滚动锚点：
+  // stick=已经读到底部时，追加后直接跟到新内容的起点，否则保持原位置。
+  function readerScrollAnchor(el) {
+    if (!el) return null;
+    return { top: el.scrollTop, height: el.scrollHeight, stick: el.scrollTop + el.clientHeight >= el.scrollHeight - 8 };
+  }
+  function applyReaderScrollAnchor(el, anchor) {
+    if (!el || !anchor) return;
+    const grown = el.scrollHeight - anchor.height;
+    el.scrollTop = anchor.stick && grown > 0 ? anchor.top + grown : anchor.top;
+  }
   function renderShelf() {
     const d = state.shelf;
     if (!d) return;
@@ -1232,6 +1274,8 @@
           ${more ? '<button type="button" class="ml-btn" id="btn-book-more" style="padding:4px 12px;">加载后续</button>' : '<span>（全书已加载）</span>'}
         </div>`;
       }
+      const scrollAnchor = state.readerJumpTop ? null : readerScrollAnchor(readerEl.querySelector('.ml-reader-body'));
+      state.readerJumpTop = false;
       readerEl.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;">
           <h3 style="margin:0;font-size:18px;">${esc(cur.title || '未命名作品')}</h3>
@@ -1245,10 +1289,12 @@
         <div class="ml-reader-body">${esc(bodyText || '（无正文）')}</div>
         ${pager}
       `;
+      applyReaderScrollAnchor(readerEl.querySelector('.ml-reader-body'), scrollAnchor);
 
       listEl.querySelectorAll('[data-book-idx]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.selectedBookIdx = Number(btn.getAttribute('data-book-idx') || 0);
+          state.readerJumpTop = true;  // 换了一本书：不沿用上一本的滚动位置
           renderShelf();
         });
       });
@@ -1564,6 +1610,35 @@
       if (preview && preview.success !== false) state.templatePreview = preview;
       renderTemplate();
     } catch (err) { showDatesError('日程模板加载失败: ' + (err?.message || err)); }
+    // 重排记录排在上两个查询之后：页面同时在途的请求不超过 2 个。
+    await loadReplanLog();
+  }
+
+  // ---- 今天剩余时间重排（v1.28.0，#38）----
+  async function loadReplanLog() {
+    try {
+      const res = await window.maibot.query('replan_log', {});
+      if (res && res.success !== false) { state.replanLog = res; renderReplanLog(); }
+    } catch { /* 重排记录加载失败不阻断模板编辑 */ }
+  }
+
+  function renderReplanLog() {
+    const data = state.replanLog;
+    if (!data) return;
+    const today = data.today || {};
+    document.getElementById('replan-status').textContent =
+      `今日自动重排 ${today.replan_count ?? 0}/${today.daily_max ?? 0}${today.auto_enabled === '开启' ? '' : '（自动已关闭）'}`;
+    const items = data.items || [];
+    document.getElementById('replan-log').innerHTML = items.length ? items.map((item) => `
+      <div class="ml-card" style="padding:10px 12px;margin-bottom:8px;display:flex;gap:10px;justify-content:space-between;align-items:flex-start;">
+        <div style="min-width:0;flex:1;">
+          <div style="font-size:12px;color:var(--ml-muted);">${esc(item.time)} · 触发：${esc(item.trigger_zh)}</div>
+          <div style="font-size:13px;margin-top:2px;word-break:break-word;">${esc(item.reason || '（未写原因）')}</div>
+          <div style="font-size:12px;color:var(--ml-muted);margin-top:2px;word-break:break-word;">${esc(item.detail)}</div>
+        </div>
+        <span class="ml-badge ${item.status === 'ok' ? 'ml-badge-good' : 'ml-badge-warn'}">${item.status === 'ok' ? '成功' : '未生效'}</span>
+      </div>
+    `).join('') : '<div class="ml-empty">还没有重排记录</div>';
   }
 
   async function refreshTemplatePreview() {
@@ -1859,6 +1934,37 @@
       await refreshTemplatePreview();
     } catch (err) { msg.style.color = '#b91c1c'; msg.textContent = '重新生成失败：' + (err?.message || err); }
     finally { btn.disabled = false; btn.textContent = '重新生成今天'; }
+  });
+  document.getElementById('btn-replan-today').addEventListener('click', async (e) => {
+    const btn = e.currentTarget; btn.disabled = true; btn.textContent = '重排中…';
+    const msg = document.getElementById('replan-msg');
+    msg.style.color = ''; msg.textContent = '已开始重排（要跑一次模型，通常十几秒到一分钟）…';
+    // 后台执行：靠轮询重排记录拿结果。记下点击时已有的记录，等一条新的手动记录出现。
+    const seen = new Set((state.replanLog?.items || []).map((item) => JSON.stringify(item)));
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      const res = await window.maibot.action('schedule_replan_today', {
+        reason: document.getElementById('replan-reason').value.trim(),
+      });
+      if (!res || res.success === false) {
+        throw new Error(res && res.error === 'busy' ? '上一次重排还在进行中' : ((res && res.error) || '启动失败'));
+      }
+      let latest = null;
+      for (let i = 0; i < 120 && !latest; i++) {
+        await pause(2000);
+        const log = await window.maibot.query('replan_log', {});
+        latest = (log && log.success !== false ? log.items || [] : [])
+          .find((item) => item.trigger === 'manual' && !seen.has(JSON.stringify(item))) || null;
+      }
+      if (!latest) throw new Error('还没等到结果，稍后刷新本页查看重排记录');
+      msg.style.color = latest.status === 'ok' ? '#15803d' : '#b91c1c';
+      msg.textContent = (latest.status === 'ok' ? '重排完成：' : '重排没有生效：') + latest.detail;
+    } catch (err) {
+      msg.style.color = '#b91c1c'; msg.textContent = '重排失败：' + (err?.message || err);
+    } finally {
+      btn.disabled = false; btn.textContent = '重排今天剩余安排';
+      await loadReplanLog();
+    }
   });
 
   // Digest sub-view toggles

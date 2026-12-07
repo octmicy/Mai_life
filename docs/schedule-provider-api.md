@@ -31,19 +31,16 @@
 
 ```python
 async def read_schedule(ctx):
-    response = await ctx.api.call(
+    envelope = await ctx.api.call(
         "maibot-community.mai-life.get_schedule_snapshot",
         version="1",
         future_limit=3,
     )
-    if response["success"] is not True:
-        raise RuntimeError(response["error"])   # RPC 层失败（接口不存在/版本不符等）
-    envelope = response["result"]               # 业务信封，见下一节
     if envelope["success"]:
         current = envelope["data"]["current"]   # 当前活动（可能为 null）
 ```
 
-`response["success"]` 是 Host 的 RPC 层结果；业务结果在 `response["result"]` 里，是下述信封。业务失败不会抛异常，一律走信封返回——不要用 try/except 判断业务错误。
+当前 SDK 的 `ctx.api.call` 已取出 RPC 的 `result`，直接返回目标接口的业务信封，不用再取一次 `result`。接口不存在等调用错误需另行处理。若只需麦麦所在地和时区，不必查询日程，见 [`get_location` 与衣橱联动](location-wardrobe-api.md)。
 
 ## 返回信封
 
@@ -183,7 +180,7 @@ info = await ctx.api.call("maibot-community.mai-life.get_schedule_provider_info"
 
 - **只读保证**：三个接口都不写库、不调模型、不生成日程；可放心高频调用。
 - **时区单一**：所有时刻字段都是配置时区的 aware ISO 8601（`+08:00` 形式）。时区取自插件配置 `environment.timezone`，修改配置后即刻生效。
-- **当日重生成**：同一天框架被重写（如热更新强制重生成）时活动 id 可能变化、场景清空——以 `revision` 变化为准做增量刷新，不要假设 id 永生不变。
+- **区分两种日程变更**：`/麦麦重生日程` 是整日替换，活动 ID 和场景都可能变化。v1.28.0 新增的 `/麦麦重排今天 [原因]` 只重排剩余时间；自动重排使用相同规则。若应用缓存了今日时间线，应在 `revision` 改变时重新读取活动和场景，不能只刷新日期。
 - **schedule_available=false 不重试生成**：快照只报告现状；想要日程生成是麦生活自己的后台循环的事，与查询无关。
 - **帧与并发**：快照单次读取内 `current`/`next_activities` 来自同一份框架，帧内一致；连续两次调用之间可能跨过重生成。
 

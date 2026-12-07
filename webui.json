@@ -70,6 +70,10 @@
         "template_preview": {
           "api": "webui_schedule_template_preview",
           "version": "1"
+        },
+        "replan_log": {
+          "api": "webui_schedule_replan_log",
+          "version": "1"
         }
       },
       "actions": {
@@ -207,6 +211,14 @@
           "version": "1",
           "parameters": {},
           "confirmation": "确认重新生成今天的日程？整日框架将被替换，已发生的活动记录不保留。"
+        },
+        "schedule_replan_today": {
+          "api": "webui_schedule_replan_today",
+          "version": "1",
+          "parameters": {
+            "reason": {"type": "string", "required": false, "max_length": 200}
+          },
+          "confirmation": "确认重排今天剩余时间的安排？现在之后的日程会被替换，已发生的不变。"
         }
       }
     },

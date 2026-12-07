@@ -11,7 +11,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..core.storage import FrameworkHistoryChanged
+from .schedule_replan import (
+    MIN_ELAPSED_MINUTES, MIN_REMAINING_MINUTES, START_TOLERANCE_MINUTES, replan_window,
+)
+
 _ALLOWED={"meal","work","study","travel","leisure","sleep","nap","rest"}
+
+
+def node_id(day: str, start_minute: int, end_minute: int, kind: str, summary: str) -> str:
+    """节点 id 由内容派生（日:起:止:类型:摘要）：内容不变则 id 不变，场景与契机才能跨重排对上。"""
+    seed=f"{day}:{start_minute}:{end_minute}:{kind}:{summary}"
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
 
 # 身份信号只从人格串里读已经写明的内容，不替用户假定身份；不同人的麦麦身份不同。
 _IDENTITY_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -233,22 +244,27 @@ class ScheduleService:
         overlap=len(generated & recent_summaries)
         return overlap>=max(2,int(len(generated)*0.5))
 
-    def _fixed_content_missing(self,weekend:bool,raw:Any)->list[str]:
+    def _fixed_rows(self,weekend:bool,from_minute:int|None=None):
+        for n in self._template().get("weekend" if weekend else "workday") or []:
+            if not isinstance(n,dict) or not (n.get("time_fixed") or n.get("content_fixed")):continue
+            if from_minute is not None and n.get("time_fixed"):
+                end=to_minute(str(n.get("end") or ""),allow_day_end=True)
+                if end is None or end<=from_minute:continue
+            yield n
+
+    def _fixed_content_missing(self,weekend:bool,raw:Any,*,from_minute:int|None=None)->list[str]:
         """content_fixed 节点必须出现在生成结果里；返回缺失的 summary 清单（#33 建议 1）。"""
-        template=self._template()
-        nodes=template.get("weekend" if weekend else "workday")
-        if not isinstance(nodes,list):return []
         normalize=lambda text:" ".join(str(text or "").split())
         generated={normalize(n.get("summary")) for n in raw if isinstance(n,dict)} if isinstance(raw,list) else set()
-        return [normalize(n.get("summary")) for n in nodes
-                if isinstance(n,dict) and n.get("content_fixed")
-                and normalize(n.get("summary")) and normalize(n.get("summary")) not in generated]
+        return [normalize(n["summary"]) for n in self._fixed_rows(weekend,from_minute)
+                if n.get("content_fixed") and normalize(n["summary"]) not in generated]
 
-    def _apply_time_fixed(self,day:str,weekend:bool,nodes:list[dict[str,Any]])->list[dict[str,Any]]:
+    def _apply_time_fixed(self,day:str,weekend:bool,nodes:list[dict[str,Any]], *,
+                          from_minute:int|None=None)->list[dict[str,Any]]:
         """time_fixed 节点后处理注入：按用户锁定的起止原样保留，裁切与之重叠的自由节点。
 
         模型只安排其余空档；固定作息不被挪动（#33 建议 1/2）。注入后重新排序并修复重叠，
-        复用 _validate 的 id 生成口径。固定节点自身不裁切（保存时已校验彼此不重叠）。
+        复用 _validate 的 id 生成口径。整日保留完整固定段；部分重排只注入起点之后的时长。
         """
         template=self._template()
         fixed_raw=template.get("weekend" if weekend else "workday")
@@ -258,11 +274,17 @@ class ScheduleService:
             if not isinstance(n,dict) or not n.get("time_fixed"):continue
             start=to_minute(str(n.get("start") or "")); end=to_minute(str(n.get("end") or ""),allow_day_end=True)
             if start is None or end is None or end<=start:continue
+            energy=max(-12.0,min(12.0,float(n.get("energy_load") or 0)))
+            if from_minute is not None:
+                if end<=from_minute:continue
+                if start<from_minute:
+                    energy*= (end-from_minute)/(end-start)
+                    start=from_minute
             kind=str(n.get("kind") or "rest").lower(); kind=kind if kind in _ALLOWED else "rest"
             fixed.append({"start_minute":start,"end_minute":end,"kind":kind,
                           "summary":str(n.get("summary") or "固定安排")[:160],
                           "location":str(n.get("location") or "家里")[:80],
-                          "energy_load":max(-12.0,min(12.0,float(n.get("energy_load") or 0))),
+                          "energy_load":energy,
                           "shareability":max(0.0,min(1.0,float(n.get("shareability") or 0.1))),
                           "_fixed":True})
         if not fixed:return nodes
@@ -277,9 +299,15 @@ class ScheduleService:
                     if ps<fs:nxt.append((ps,fs))
                     if pe>fe:nxt.append((fe,pe))
                 pieces=nxt
+            # 部分重排按实际保留时长分配精力。餐效是一次性的，只在最长的空档安排这一餐。
+            if from_minute is not None and item["kind"]=="meal" and len(pieces)>1:
+                pieces=[max(pieces,key=lambda p:p[1]-p[0])]
             for ps,pe in pieces:
                 if pe>ps:
-                    trimmed=dict(item); trimmed["start_minute"]=ps; trimmed["end_minute"]=pe; free.append(trimmed)
+                    trimmed=dict(item); trimmed["start_minute"]=ps; trimmed["end_minute"]=pe
+                    if from_minute is not None and (ps,pe)!=(s,e):
+                        trimmed["energy_load"]*= (pe-ps)/(e-s)
+                    free.append(trimmed)
         merged=free+fixed
         merged.sort(key=lambda x:x["start_minute"])
         result=[]; last_end=-1
@@ -288,8 +316,7 @@ class ScheduleService:
                 if item.get("_fixed"):continue  # 固定节点彼此不重叠（保存校验保证），被挤说明自由节点越界
                 item["start_minute"]=last_end
             if item["end_minute"]<=item["start_minute"]:continue
-            seed=f"{day}:{item['start_minute']}:{item['end_minute']}:{item['kind']}:{item['summary']}"
-            item["id"]=hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]; item["day"]=day
+            item["id"]=node_id(day,item["start_minute"],item["end_minute"],item['kind'],item['summary']); item["day"]=day
             item.pop("_fixed",None)
             result.append(item); last_end=item["end_minute"]
         return result
@@ -413,8 +440,7 @@ class ScheduleService:
         target=next((item for item in result if item.get("kind")=="leisure"),None)
         if target is None:return result
         target["summary"]=(str(target.get("summary") or "自由活动")+"，也为临近的重要安排做些准备")[:160]
-        seed=f"{day}:{target['start_minute']}:{target['end_minute']}:{target['kind']}:{target['summary']}"
-        target["id"]=hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
+        target["id"]=node_id(day,target['start_minute'],target['end_minute'],target['kind'],target['summary'])
         return result
 
     async def _generate_with_retry(self, prompt: str, system: str, fallback: Any, *,
@@ -439,8 +465,13 @@ class ScheduleService:
         return None
 
     # 所有 LLM 日程必须经过时间、类型、重叠和必要节点校验。
-    def _validate(self, day: str, raw: Any, state: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """规范化节点、修复可安全修复的重叠，并拒绝缺少夜间睡眠或进餐的框架。"""
+    def _validate(self, day: str, raw: Any, state: dict[str, Any] | None = None, *,
+                  require_daily_minimum: bool=True) -> list[dict[str, Any]]:
+        """规范化节点、修复可安全修复的重叠，并拒绝缺少夜间睡眠或进餐的框架。
+
+        require_daily_minimum=False 只做结构校验：给「一天中的一段」（v1.28.0 剩余日程重排）用，
+        全天作息要求改由合并后的整日框架来把关。
+        """
         if not isinstance(raw,list): return []
         cleaned=[]
         for index,item in enumerate(raw):
@@ -464,19 +495,20 @@ class ScheduleService:
         for item in cleaned:
             if item["start_minute"]<last_end: item["start_minute"]=last_end
             if item["end_minute"]<=item["start_minute"]: continue
-            seed=f"{day}:{item['start_minute']}:{item['end_minute']}:{item['kind']}:{item['summary']}"
-            item["id"]=hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]; item["day"]=day
+            item["id"]=node_id(day,item['start_minute'],item['end_minute'],item['kind'],item['summary']); item["day"]=day
             result.append(item); last_end=item["end_minute"]
+        return result if not require_daily_minimum or self._meets_daily_minimum(result,state) else []
+
+    @staticmethod
+    def _meets_daily_minimum(nodes:list[dict[str,Any]],state:dict[str,Any]|None)->bool:
+        """只读最终节点，不为检查作息而重新规范化历史行或推导 ID。"""
         night_sleep=sum(
             max(0,min(item["end_minute"],10*60)-item["start_minute"])
             +max(0,item["end_minute"]-max(item["start_minute"],21*60))
-            for item in result if item["kind"]=="sleep"
+            for item in nodes if item["kind"]=="sleep"
         )
-        meals=sum(x["kind"]=="meal" for x in result)
-        # 饥饿偏高时要求三餐齐全，避免少餐框架把饥饿锁在告警区。
         hungry=float((state or {}).get("hunger",0) or 0)>75
-        if hungry and meals<3: return []
-        return result if night_sleep>=5*60 and meals>=2 else []
+        return night_sleep>=5*60 and sum(n["kind"]=="meal" for n in nodes)>=(3 if hungry else 2)
 
     @staticmethod
     def _state_deltas(node:dict[str,Any])->dict[str,float]:
@@ -503,29 +535,21 @@ class ScheduleService:
             blocks.append("最近几天的安排（时间结构可以相似，具体内容必须明显错开）：\n"+"\n".join(recent))
         return "\n".join(blocks)
 
-    async def ensure_day(self, now: datetime, personality: str, weather_text: str, force: bool=False,
-                         memory_context: dict[str,Any]|None=None,
-                         environment: dict[str,Any]|None=None) -> list[dict[str, Any]]:
-        day=now.strftime("%Y-%m-%d"); existing=await self.store.get_framework(day)
-        if existing and not force: return existing
-        # 人格串是身份的唯一来源：刷新到实例，回落模板与提示词都按它定向。
-        self._personality=str(personality or "")
-        state=await self.store.get_state()
-        weekend=now.weekday()>=5; fallback=self._apply_memory_hints(day,self._fallback(day,weekend),memory_context)
-        # v1.27.0（#33）：先刷新 DB 模板缓存，再收集用户硬约束（固定时段/固定事项）。
-        await self.refresh_template_cache()
-        fixed_notes=[]
-        for n in (self._template().get("weekend" if weekend else "workday") or []):
-            if not isinstance(n,dict):continue
+    def _fixed_notes(self, weekend: bool, *, from_minute:int|None=None) -> list[str]:
+        """用户硬约束文案（固定时段 / 固定事项）；ensure_day 与 replan_remaining 共用。"""
+        notes: list[str] = []
+        for n in self._fixed_rows(weekend,from_minute):
             if n.get("time_fixed"):
-                fixed_notes.append(f"固定时段 {n.get('start')}-{n.get('end')}（{n.get('kind')}）：{n.get('summary')}")
+                start=n.get("start") if from_minute is None else hhmm(max(from_minute,to_minute(n["start"]) or 0))
+                notes.append(f"固定时段 {start}-{n.get('end')}（{n.get('kind')}）：{n.get('summary')}")
             elif n.get("content_fixed"):
-                fixed_notes.append(f"必须安排的事项：{n.get('summary')}（时段可在空档中微调）")
-        variety=await self._variety_context(now)
+                notes.append(f"必须安排的事项：{n.get('summary')}（时段可在空档中微调）")
+        return notes
+
+    async def _inspiration_context(self, now: datetime, environment: dict[str,Any]|None) -> str:
+        """历法背景 + 活动/作品灵感；ensure_day 与 replan_remaining 共用的变化源，没有素材时返回空串。"""
         calendar_bits=[str(environment.get(key)) for key in ("day_type","holiday","lunar","solar_term","upcoming_festival")
                        if environment and environment.get(key) and environment.get(key)!="无"]
-        if calendar_bits:
-            variety=(variety+"\n今日历法："+ "，".join(calendar_bits[:4])).strip()
         ideas: list[str] = []
         try:
             for note in await self.store.recent_exploration_notes(now.timestamp(),5):
@@ -547,8 +571,26 @@ class ScheduleService:
                     ideas.append(f"自己的作品《{title[:30]}》")
         except Exception: pass
         picked=random.sample(ideas,min(3,len(ideas))) if ideas else []
-        if picked:
-            variety=(variety+"\n今天可以考虑的活动灵感（自由选用，不要硬塞）："+ "、".join(picked)).strip()
+        bits=[]
+        if calendar_bits:bits.append("今日历法："+ "，".join(calendar_bits[:4]))
+        if picked:bits.append("今天可以考虑的活动灵感（自由选用，不要硬塞）："+ "、".join(picked))
+        return "\n".join(bits)
+
+    async def ensure_day(self, now: datetime, personality: str, weather_text: str, force: bool=False,
+                         memory_context: dict[str,Any]|None=None,
+                         environment: dict[str,Any]|None=None) -> list[dict[str, Any]]:
+        day=now.strftime("%Y-%m-%d"); existing=await self.store.get_framework(day)
+        if existing and not force: return existing
+        # 人格串是身份的唯一来源：刷新到实例，回落模板与提示词都按它定向。
+        self._personality=str(personality or "")
+        state=await self.store.get_state()
+        weekend=now.weekday()>=5; fallback=self._apply_memory_hints(day,self._fallback(day,weekend),memory_context)
+        # v1.27.0（#33）：先刷新 DB 模板缓存，再收集用户硬约束（固定时段/固定事项）。
+        await self.refresh_template_cache()
+        fixed_notes=self._fixed_notes(weekend)
+        variety=await self._variety_context(now)
+        extra=await self._inspiration_context(now,environment)
+        if extra:variety=(variety+"\n"+extra).strip()
         prompt=(f"为虚拟网友{self.bot_name}生成{day}的生活框架。{'周末' if weekend else '工作日'}，天气背景：{weather_text}。\n"
                 f"人格：{personality or '自然、独立、有自己的生活'}\n"
                 f"{self._identity_note(personality)}\n"
@@ -616,7 +658,128 @@ class ScheduleService:
         if not nodes:nodes=fallback
         self._last_generation_report={"day":day,"source":source,"rejections":rejections[-6:],
                                       "fixed_constraints":len(fixed_notes),"generated_at":now.timestamp()}
-        await self.store.replace_framework(day,nodes,source=source); return await self.store.get_framework(day)
+        await self.store.replace_framework(day,nodes,source=source)
+        # v1.28.0（#38）：记下这份日程是按什么天气生成的——天气翻转时要拿它判断"原安排还合不合适"。
+        await self.store.schedule_day_meta_set(day,weather_text=str(weather_text or "")[:120],generated_at=now.timestamp())
+        return await self.store.get_framework(day)
+
+    async def replan_remaining(self, now: datetime, personality: str, weather_text: str, *, trigger: str,
+                               reason: str, memory_context: dict[str,Any]|None=None,
+                               environment: dict[str,Any]|None=None) -> dict[str, Any]:
+        """Issue #38：只重排「现在之后」的日程，已发生的节点原样保留。
+
+        模型失败或结果不合格时当天日程保持不变（success=False + error），由调用方记账；
+        成功返回 from_minute（重排起点）、kept（保留节点数）、nodes（新安排节点数）。
+        """
+        day=now.strftime("%Y-%m-%d"); existing=await self.store.get_framework(day)
+        if not existing:return {"success":False,"error":"no_framework"}
+        minute=now.hour*60+now.minute
+        state=await self.store.get_state()
+        current,_=self.current_and_next(existing,minute)
+        keep_current=False
+        cut=now.replace(second=0,microsecond=0).timestamp()
+        if current:
+            # 时间线只结算 end > last_updated_at 的节点；不能把新结束时间倒填到游标之前。
+            elapsed=minute-current["start_minute"]
+            cursor=float(state.get("last_updated_at") or 0)
+            history=await self.store.framework_history_ids(day,minute)
+            keep_current=(current["id"] in history or cursor>=cut
+                          or (elapsed<MIN_ELAPSED_MINUTES and cursor>cut-elapsed*60)
+                          or (current["kind"]=="meal" and now.timestamp()>cut-elapsed*60))
+        window=replan_window(existing,minute,keep_current=keep_current); start=window["from_minute"]
+        if 1440-start<MIN_REMAINING_MINUTES:return {"success":False,"error":"nothing_left"}
+        if not self.llm.task_available("schedule"):return {"success":False,"error":"model_unavailable"}
+        self._personality=str(personality or ""); weekend=now.weekday()>=5
+        await self.refresh_template_cache()
+        kept,remaining=window["kept"],window["remaining"]
+        whole_kept=kept[:-1] if window["truncated"] else kept
+        if window["truncated"]:
+            piece=kept[-1]
+            piece["id"]=node_id(day,piece["start_minute"],start,piece["kind"],piece["summary"])
+        # 日记纯日程驱动：今天的日记还没写，新安排就必须再排一个日记节点。
+        diary_expected=(any("日记" in str(n.get("summary") or "") for n in remaining)
+                        and not await self.store.get_diary(day))
+        fixed_notes=self._fixed_notes(weekend,from_minute=start)
+        extra=await self._inspiration_context(now,environment)
+        variety=(await self._variety_context(now))+(("\n"+extra) if extra else "")
+        def outline(nodes:list[dict[str,Any]])->str:
+            return "\n".join(f"- {hhmm(int(n['start_minute']))}-{hhmm(int(n['end_minute']))} {n.get('summary')}"
+                             for n in nodes)
+        start_text=hhmm(start)
+        prompt=(f"为虚拟网友{self.bot_name}重新安排{day}从{start_text}到24:00的生活。"
+                f"{'周末' if weekend else '工作日'}，天气背景：{weather_text}。\n"
+                f"重排原因：{str(reason or '')[:300]}\n"
+                f"人格：{personality or '自然、独立、有自己的生活'}\n"
+                f"{self._identity_note(personality)}\n"
+                f"{self._state_summary(state)}\n"
+                f"今天已经发生的安排（保持不变，新安排要与之自然衔接）：\n{outline(kept) or '（无）'}\n"
+                f"原本之后的安排（因上面的原因需要调整，不要原样照搬）：\n{outline(remaining) or '（无）'}\n"
+                f"参考节奏（只参考时间结构和比例，禁止照抄里面的描述）："
+                f"{json.dumps(self._schedule_reference(day,weekend),ensure_ascii=False)}\n"
+                + ("\n用户硬约束（必须满足：固定时段不得挪动，固定事项不得遗漏）：\n"+"\n".join(fixed_notes)+"\n" if fixed_notes else "")
+                + f"匿名生活记忆：{json.dumps(memory_context or {},ensure_ascii=False)}。日期提示不含用户身份，不得猜测是谁。"
+                + (variety+"\n" if variety else "")
+                + "要求：\n"
+                f"1) 第一个节点从{start_text}开始，按时间顺序一直安排到24:00，最后一个节点是夜间睡眠（end 填 24:00）；\n"
+                "2) 新安排要体现重排原因带来的变化；原因涉及主人时，只在主人确实会在的时间段安排陪伴，"
+                "其余时间安排自己的生活；\n"
+                "3) summary 只写自己正在做什么、必须具体（例如'一个人慢慢吃完晚饭''把连载写到第三章'），"
+                "不要写主人的去向或原因；工作/学习段与上面的人格身份一致；\n"
+                "4) 日程应符合普通人的时间、精力和生活常识，不安排突兀的高强度事项，时间不重叠，"
+                "跨过饭点要安排吃饭，到目前用餐不足两顿时补上；\n"
+                "5) energy_load 是该节点对精力的影响合计值：工作/学习 -2~-6，睡眠 +4~+8，餐饮 -1，"
+                "休闲 -1~-3，出行 -2~-4；\n"
+                + ("6) 剩余时间里必须包含一个写日记的节点：kind 用 rest 或 leisure，summary 明确含「写日记」，"
+                   "时长 20~40 分钟；\n" if diary_expected else "")
+                + "返回JSON数组。字段必须是start,end,kind,summary,location,energy_load,shareability。"
+                "kind只能是meal/work/study/travel/leisure/sleep/nap/rest。")
+        rejections: list[str] = []
+        accepted: list[dict[str, Any]] = []
+
+        def accept(item: Any) -> bool:
+            part=[n for n in self._validate(day,item,state,require_daily_minimum=False) if n["end_minute"]>start]
+            if not part:
+                rejections.append("结构不合法"); return False
+            first,last=part[0],part[-1]
+            begin,end=first["start_minute"],first["end_minute"]
+            if begin<start:first["energy_load"]*= (end-start)/(end-begin)
+            if begin<=start+START_TOLERANCE_MINUTES:first["start_minute"]=start
+            if last["kind"]=="sleep":last["end_minute"]=1440
+            for n in (first,last):
+                n["id"]=node_id(day,n["start_minute"],n["end_minute"],n["kind"],n["summary"])
+            part=self._apply_time_fixed(day,weekend,part,from_minute=start)
+            reasons=[]
+            if not part or part[0]["start_minute"]!=start:
+                reasons.append(f"没有从重排时间 {start_text} 开始安排")
+            if not part or part[-1]["kind"]!="sleep" or part[-1]["end_minute"]!=1440:
+                reasons.append("没有以夜间睡眠收尾")
+            if diary_expected and not any("日记" in n["summary"] for n in part):
+                reasons.append("缺少日记节点")
+            # 截断片段虽是历史，但不是已做完的固定事项；被裁掉的模型条目也不能抵数。
+            missing=self._fixed_content_missing(weekend,[*whole_kept,*part],from_minute=start)
+            if missing:reasons.append("缺少用户固定事项："+"、".join(missing))
+            candidate=[*kept,*part]
+            if not self._meets_daily_minimum(candidate,state):reasons.append("与已发生的安排合并后不满足全天作息要求")
+            if reasons:
+                rejections.append("；".join(reasons)); return False
+            accepted.extend(candidate)
+            return True
+
+        raw=await self._generate_with_retry(prompt,"你是生活日程规划器，只输出合法JSON数组。",[],
+            task_kind="schedule",request_type="schedule_replan",check=accept)
+        if raw is None:
+            error=("模型结果不合格："+"；".join(rejections[-1:])) if rejections else "generation_failed"
+            self.logger.warning(f"[MaiLife] 日程重排未通过 trigger={trigger} start={start_text} error={error}")
+            return {"success":False,"error":error}
+        try:
+            await self.store.replace_framework(day,accepted,source="llm",keep_ids=[n["id"] for n in whole_kept],
+                                               replan_minute=minute,completion_at=cut if window["truncated"] else None)
+        except FrameworkHistoryChanged as exc:
+            return {"success":False,"error":str(exc)}
+        count=len(accepted)-len(kept)
+        self.logger.info(f"[MaiLife] 日程重排完成 trigger={trigger} start={start_text} "
+                         f"kept={len(kept)} replaced={len(remaining)} nodes={count}")
+        return {"success":True,"from_minute":start,"kept":len(kept),"nodes":count,"replaced":len(remaining)}
 
     @staticmethod
     def current_and_next(nodes: list[dict[str, Any]], minute: int) -> tuple[dict[str, Any]|None,dict[str, Any]|None]:

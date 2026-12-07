@@ -266,6 +266,10 @@ reading_annotation_task = ""
 # 推理模型的思考链占用输出预算，写死小上限（如 300/900）会把正文挤成空响应。
 max_output_tokens = 0
 
+# 单次模型调用等待上限（毫秒），仅用于日程、场景细化、创作提纲/正文/审校。
+# 0 使用宿主默认超时；慢模型可按实际推理时长调大，不会延长聊天等其他调用。
+llm_rpc_timeout_ms = 0
+
 
 [usage]
 # 只统计，不设置每日 Token 限额。
@@ -275,7 +279,7 @@ retention_days = 30
 
 [schedule]
 # 每天强制重新生成生活框架的小时，范围 0～23。
-# 插件首次启动且缺少当日日程时仍会立即生成。
+# 插件首次启动且缺少当日日程时，会在后台补齐，不阻塞重载。
 generate_hour = 3
 
 # 提前多少分钟细化当前和下一生活场景，范围 10～240 分钟。
@@ -283,6 +287,32 @@ detail_lead_minutes = 60
 
 # 日程骨架模板，相对于插件目录。普通用户通常无需修改。
 template_file = "mai_template.json"
+
+# 只调整今天剩余的安排。默认在主人私聊命中关键词或天气类别改变时先让模型判断。
+# 关键词按字面量匹配，不区分大小写；空列表恢复默认词表。关闭模型判定后，命中即尝试重排。
+replan_enabled = true
+replan_keywords = [
+    "加班", "早退", "请假", "调休", "停课", "调课", "出差", "放假",
+    "到家", "回家", "出门", "不回家", "晚点回", "来不了", "不过去了",
+    "取消", "改期", "改约", "推迟", "临时有事", "下雨", "下雪", "台风", "暴雨", "冰雹",
+    "来客人", "生病", "发烧", "去医院",
+]
+replan_judge_enabled = true
+replan_weather_enabled = true
+# 主人安静若干分钟后回看最近私聊；0 = 关闭，正数仅在启用模型判定时生效。
+replan_quiet_minutes = 0
+# 自动重排冷却、每日成功次数上限（0 = 不自动重排）、当地截止整点（24 = 不限）。
+# 手动 /麦麦重排今天 [原因] 或面板重排不受这些限制，不会计入自动次数。
+replan_min_gap_minutes = 60
+replan_daily_max = 3
+replan_latest_hour = 23
+
+
+[linkage]
+# 只读 get_location：其他插件可读取麦麦配置的时区、城市与缓存的城市坐标，不含用户位置。
+share_location = true
+# 生图时取今日穿搭，需麦麦衣橱 v0.4.5+ 的 get_today_outfit；关闭不影响位置共享。
+wardrobe_enabled = false
 
 
 [proactive]

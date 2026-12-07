@@ -841,13 +841,14 @@ class DocContractTests(unittest.TestCase):
         root = Path(__file__).parents[1]
         source = (root / "plugin.py").read_text(encoding="utf-8-sig", errors="replace")
         count = len(re.findall(r"^\s*@Command\(", source, flags=re.MULTILINE))
-        # v1.23.0 精简指令集：22 条命令收敛为保留的 11 条（删 11 条查询类命令）。
-        self.assertEqual(count, 11)
+        # v1.23.0 精简指令集：22 条命令收敛为保留的 11 条（删 11 条查询类命令）；
+        # v1.28.0（#38）新增 /麦麦重排今天 → 12 条。
+        self.assertEqual(count, 12)
         doc_path = root / "CONTRIBUTING.md"
         if not doc_path.exists():
             self.skipTest("CONTRIBUTING.md 未入库（本地文档），命令数同步守卫跳过")
         doc = doc_path.read_text(encoding="utf-8-sig", errors="replace")
-        self.assertIn("11 Command", doc,
+        self.assertIn("12 Command", doc,
                       "CONTRIBUTING.md 的命令数与 plugin.py 实际不符，请同步")
         readme = (root / "README.md").read_text(encoding="utf-8-sig", errors="replace")
         for name in ("/麦麦帮助", "/麦麦立即创作", "/麦麦休息测试", "/麦麦重生日程"):
@@ -1834,6 +1835,9 @@ class CommandFixTests(unittest.IsolatedAsyncioTestCase):
         })
         result=await plugin.cmd_create_now(**common)
         self.assertTrue(result[0])
+        # v1.28.0（Issue #36）：创作流水线放后台执行——命令先回执"已开始"，完成后单独通知结果。
+        self.assertIn("已开始一次创作判断",self._sent_texts(ctx)[-1])
+        if plugin._transient:await asyncio.gather(*list(plugin._transient))
         text=self._sent_texts(ctx)[-1]
         self.assertIn("已创作并归档《",text); self.assertIn("（公开）",text)
         self.assertNotIn("archived",text); self.assertNotIn('"status"',text)
@@ -3835,14 +3839,15 @@ class V11412WebuiOverviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_overview_linkage_reflects_config_and_detection(self):
         plugin = await self._plugin(drawpic_enabled=False, drawpic_loaded=None)
         data = await plugin.webui_status_overview()
-        self.assertEqual(data["linkage"], {"drawpic_enabled": False, "drawpic_detected": False})
+        wardrobe = {"share_location": True, "wardrobe_enabled": False, "wardrobe_detected": False}
+        self.assertEqual(data["linkage"], {"drawpic_enabled": False, "drawpic_detected": False, **wardrobe})
         plugin = await self._plugin(drawpic_enabled=True, drawpic_loaded=True)
         data = await plugin.webui_status_overview()
-        self.assertEqual(data["linkage"], {"drawpic_enabled": True, "drawpic_detected": True})
+        self.assertEqual(data["linkage"], {"drawpic_enabled": True, "drawpic_detected": True, **wardrobe})
         # 开关开着但未检测到绘图插件：detected 不得编造为 True。
         plugin = await self._plugin(drawpic_enabled=True, drawpic_loaded=False)
         data = await plugin.webui_status_overview()
-        self.assertEqual(data["linkage"], {"drawpic_enabled": True, "drawpic_detected": False})
+        self.assertEqual(data["linkage"], {"drawpic_enabled": True, "drawpic_detected": False, **wardrobe})
 
     async def test_overview_schedule_next_node_view(self):
         plugin = await self._plugin()
@@ -4879,7 +4884,8 @@ class V11412WebuiConfigSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(data["environment"]), {"timezone", "city", "weather_refresh_minutes"})
         self.assertEqual(data["environment"]["city"], "杭州")
         self.assertEqual(data["environment"]["weather_refresh_minutes"], 45)
-        self.assertEqual(data["linkage"], {"drawpic_enabled": "开启", "drawpic_detected": "开启"})
+        self.assertEqual(data["linkage"], {"drawpic_enabled": "开启", "drawpic_detected": "开启",
+                                           "share_location": "开启", "wardrobe_enabled": "关闭", "wardrobe_detected": "关闭"})
         self.assertEqual(set(data["context"]), {"enabled", "continuity_enabled",
                                                 "continuity_interval_minutes", "prompt_max_chars",
                                                 "outbound_turn_guard", "turn_expire_seconds",
@@ -4949,7 +4955,11 @@ class V11412WebuiConfigSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["creation"]["continuation_chapter_tail_chars"], 400)
         self.assertEqual(set(data["schedule"]), {"generate_hour", "detail_lead_minutes",
                                                  "template_file", "detailed_schedule",
-                                                 "persona_schedule_hint", "template_status"})
+                                                 "persona_schedule_hint", "template_status",
+                                                 "replan_enabled", "replan_keywords", "replan_judge_enabled",
+                                                 "replan_quiet_minutes", "replan_weather_enabled",
+                                                 "replan_min_gap_minutes", "replan_daily_max",
+                                                 "replan_latest_hour"})
         self.assertEqual(set(data["proactive"]), {"enabled", "patrol_interval_minutes",
                                                   "min_interval_minutes",
                                                   "recent_user_silence_minutes",
@@ -4966,7 +4976,10 @@ class V11412WebuiConfigSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_config_summary_drawpic_detected_follows_runtime(self):
         plugin = await self._plugin(drawpic_loaded=None)
         data = await plugin.webui_config_summary()
-        self.assertEqual(data["linkage"], {"drawpic_enabled": "开启", "drawpic_detected": "关闭"})
+        # v1.28.0（#39）：联动节还带位置共享（默认开）与衣橱联动（默认关、未探测）三个键。
+        self.assertEqual(data["linkage"], {"drawpic_enabled": "开启", "drawpic_detected": "关闭",
+                                           "share_location": "开启", "wardrobe_enabled": "关闭",
+                                           "wardrobe_detected": "关闭"})
 
 
 class V1250MaintenanceParallelTests(unittest.IsolatedAsyncioTestCase):
@@ -5462,14 +5475,15 @@ class V11412WebuiJsonStructureTests(unittest.TestCase):
                 self.assertEqual(set(actions), {"date_write", "date_delete", "candidate_set",
                                                 "book_import_check", "book_import_begin", "book_import_chunk",
                                                 "book_import_commit", "book_import_cancel", "book_read",
-                                                "schedule_template_save", "schedule_regenerate_today"},
+                                                "schedule_template_save", "schedule_regenerate_today",
+                                                "schedule_replan_today"},
                                  f"{page_id} 动作白名单（日期/书籍导入/日程模板）")
                 self.assertEqual(actions["date_write"].get("api"), "webui_date_write")
                 self.assertEqual(actions["date_delete"].get("api"), "webui_date_delete")
                 self.assertEqual(actions["candidate_set"].get("api"), "webui_date_candidate_set")
                 # 破坏性/落库动作必须声明确认文案；分块上传等高频非破坏动作不得带确认（否则每块弹窗）。
                 destructive = {"date_write", "date_delete", "candidate_set", "book_import_commit",
-                               "schedule_template_save", "schedule_regenerate_today"}
+                               "schedule_template_save", "schedule_regenerate_today", "schedule_replan_today"}
                 for name, binding in actions.items():
                     if name in destructive:
                         self.assertTrue(str(binding.get("confirmation") or ""), f"{page_id}.{name} 必须声明确认文案")
@@ -5479,10 +5493,12 @@ class V11412WebuiJsonStructureTests(unittest.TestCase):
                         self.assertIn(param.get("type"), {"string", "integer", "boolean", "object", "array"})
             else:
                 self.assertEqual(actions, {}, f"{page_id} 不得声明 actions")
-        # 11 个 WebUI 只读 API 必须全部被页面消费；v1.27.0 另允许两个日程模板只读查询。
+        # 11 个 WebUI 只读 API 必须全部被页面消费；v1.27.0 另允许两个日程模板只读查询，
+        # v1.28.0（#38）再加一个重排记录只读查询。
         self.assertTrue(set(WEBUI_API_NAMES) <= bound, f"缺少只读 API 绑定: {set(WEBUI_API_NAMES) - bound}")
         self.assertEqual(bound - set(WEBUI_API_NAMES),
-                         {"webui_schedule_template_get", "webui_schedule_template_preview"})
+                         {"webui_schedule_template_get", "webui_schedule_template_preview",
+                          "webui_schedule_replan_log"})
 
     def test_custom_html_fragments_obey_sandbox_and_bridge_contract(self):
         """校验每个 HTML 片段遵循宿主 innerHTML 注入、CSP 无外链/无网络请求及 query 绑定一致性。"""

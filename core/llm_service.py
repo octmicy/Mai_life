@@ -7,6 +7,9 @@ import json
 import time
 from typing import Any
 
+# llm_rpc_timeout_ms 放宽生效的任务：单次推理可能超过宿主默认 30s 的长任务（Issue #20 日程/场景，#36 创作）。
+RELAXED_TIMEOUT_KINDS=frozenset({"schedule","scene_detail","creation_outline","creation_body","creation_review"})
+
 
 class LLMService:
     """只接受 MaiBot 的任务路由名，不直接保存 Provider 凭据。"""
@@ -165,9 +168,9 @@ class LLMService:
         try:
             call_kwargs=self._generate_call(task,messages,temperature,self._output_limit(max_tokens))
             rpc_timeout=int(getattr(self.config.models,"llm_rpc_timeout_ms",0) or 0)
-            if rpc_timeout>0 and task_kind in {"schedule","scene_detail"}:
-                # Issue #20：日程/场景细化的单次推理可能超过宿主默认 30s RPC 上限，
-                # 按调用放宽（只影响这两类任务，其余调用维持宿主默认）。
+            if rpc_timeout>0 and task_kind in RELAXED_TIMEOUT_KINDS:
+                # Issue #20 / #36：日程、场景细化与创作（长文续写）的单次推理都可能超过宿主默认
+                # 30s RPC 上限，按调用放宽（只影响这几类长任务，其余调用维持宿主默认）。
                 result=await self.ctx.call_capability("llm.generate",timeout_ms=rpc_timeout,**call_kwargs)
             else:
                 result=await self.ctx.llm.generate(**call_kwargs)

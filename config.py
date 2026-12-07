@@ -12,9 +12,18 @@ import re
 from maibot_sdk import Field, PluginConfigBase
 from pydantic import ValidationInfo, field_validator, model_validator
 
-PLUGIN_VERSION = "1.27.1"
+PLUGIN_VERSION = "1.28.0"
 CONFIG_SCHEMA_VERSION = "1.13.0"
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+# v1.28.0（#38）：主人消息里出现这些词，才进入「要不要重排今天剩余安排」的模型判定。
+# 关键词只是省额度的预筛，是否重排由判定决定；按字面量子串匹配。
+REPLAN_DEFAULT_KEYWORDS: tuple[str, ...] = (
+    "加班", "早退", "请假", "调休", "停课", "调课", "出差", "放假",
+    "到家", "回家", "出门", "不回家", "晚点回", "来不了", "不过去了",
+    "取消", "改期", "改约", "推迟", "临时有事",
+    "下雨", "下雪", "台风", "暴雨", "冰雹",
+    "来客人", "生病", "发烧", "去医院",
+)
 
 
 def _qq_id(value:Any,field_name:str)->str:
@@ -976,9 +985,9 @@ class ModelRoutingSettings(PluginConfigBase):
 
 
     max_output_tokens: int = Field(default=0, ge=0, description="模型输出 token 上限；0=不限制，由服务商决定。", json_schema_extra=_ui("单次回复字数上限", "0=不限制（推荐）。推理模型的思考链占用输出预算，写死小上限会把正文挤成空响应；仅在对成本敏感时设正数。", 22, label_en="Max Output Tokens", hint_en="0 = unlimited (provider decides). Tight caps starve content on reasoning models."))
-    llm_rpc_timeout_ms: int = Field(default=0, ge=0, le=600000, description="日程与场景细化调用的单次 RPC 超时（毫秒）；0=使用宿主默认 30 秒。",
-        json_schema_extra=_ui("等待模型回应上限（毫秒）", "日程/场景细化的单次推理可能超过宿主默认 30 秒——设为大于所用模型最长推理时长（如 190000≈190 秒，需大于该任务的模型 hard_timeout）。0 保持宿主默认。仅影响这两类任务。", 23,
-                              label_en="Schedule RPC Timeout (ms)", hint_en="Per-call RPC timeout for schedule/scene tasks. 0 = host default 30s."))
+    llm_rpc_timeout_ms: int = Field(default=0, ge=0, le=600000, description="日程、场景细化与创作调用的单次 RPC 超时（毫秒）；0=使用宿主默认 30 秒。",
+        json_schema_extra=_ui("等待模型回应上限（毫秒）", "日程/场景细化/创作（含长文续写）的单次推理可能超过宿主默认 30 秒——设为大于所用模型最长推理时长（如 190000≈190 秒，需大于该任务的模型 hard_timeout）。0 保持宿主默认。仅影响这几类长任务。", 23,
+                              label_en="Long Task RPC Timeout (ms)", hint_en="Per-call RPC timeout for schedule, scene and creation tasks. 0 = host default 30s."))
 
 
 class UsageSettings(PluginConfigBase):
@@ -1039,6 +1048,64 @@ class ScheduleSettings(PluginConfigBase):
             "人设备注作息", "自由文本，400 字以内；存在时优先级最高——日程优先服从这段说明，其次才是人格设定。留空则完全按人格设定推导作息。", 4,
             label_en="Persona Schedule Hint", hint_en="Free-text schedule notes injected verbatim with top priority. Empty = derive from persona only.",
         ),
+    )
+    # ---- v1.28.0（#38）：今天剩余日程重排。已发生的安排不动，只换「现在之后」。----
+    replan_enabled: bool = Field(
+        default=True,
+        description="日程自动重排：主人的消息提到变化（关键词）或天气翻转时，先由模型判断是否需要调整今天剩余安排。",
+        json_schema_extra=_ui(
+            "日程自动重排", "默认开启。主人提到加班/到家/下雨等变化，或天气由晴转雨雪时，先让模型判断要不要调整；需要才重排今天「现在之后」的安排，已发生的不变。", 5,
+            label_en="Auto Schedule Replan", hint_en="On by default. When the owner mentions a change or the weather flips, an LLM judge decides whether to replan the rest of today. Past activities stay untouched.",
+        ),
+    )
+    replan_keywords: list[str] = Field(
+        default_factory=lambda: list(REPLAN_DEFAULT_KEYWORDS),
+        description="重排关键词：主人消息含其中任意一词时进入模型判定（判定通过才重排）；按字面量匹配。",
+        json_schema_extra=_ui("重排关键词","主人消息含任意一词就进入模型判定；可自由增删",6,
+                              label_en="Replan Keywords",
+                              hint_en="Owner messages containing any term go to the LLM judge. Add or remove freely."),
+    )
+    replan_judge_enabled: bool = Field(
+        default=True,
+        description="重排前模型判定：命中关键词或天气翻转后，先让模型判断是否真的需要调整日程；关闭则命中即重排。",
+        json_schema_extra=_ui("重排前模型判定","默认开启：先判断再重排，避免闲聊误触发。关闭＝命中即重排，更省一次判定但容易误改日程",7,
+                              label_en="Judge Before Replan",
+                              hint_en="On by default: an LLM judge confirms before replanning. Off = replan on every hit, cheaper but more false triggers."),
+    )
+    replan_quiet_minutes: int = Field(
+        default=0, ge=0, le=720,
+        description="安静触发：主人连续安静达到该分钟数后，让模型回看最近消息判断是否要重排；0=关闭。",
+        json_schema_extra=_ui("安静触发（分钟）","主人这么久没再说话时，让模型回看最近消息，判断剩下的安排里有没有不会再发生的事（如原定陪主人做的事）。0＝关闭（默认，最省额度）",8,
+                              label_en="Quiet Trigger (min)",
+                              hint_en="After this much owner silence, an LLM judge reviews recent messages. 0 = off (default, saves tokens)."),
+    )
+    replan_weather_enabled: bool = Field(
+        default=True,
+        description="天气翻转触发：天气在晴与雨雪之间翻转时进入模型判定。",
+        json_schema_extra=_ui("天气翻转触发","默认开启：天气由晴转雨雪（或反过来）时，让模型判断剩下的安排要不要改（比如原定的外出改成室内）",9,
+                              label_en="Weather Flip Trigger",
+                              hint_en="On by default: when weather flips between clear and rain/snow, an LLM judge decides whether the rest of the day should change."),
+    )
+    replan_min_gap_minutes: int = Field(
+        default=60, ge=0, le=720,
+        description="两次自动重排之间的最小间隔（分钟）。",
+        json_schema_extra=_ui("自动重排最小间隔（分钟）","两次自动重排至少间隔这么久，避免日程被反复改动；手动重排不受限。",10,
+                              label_en="Auto Replan Min Gap (min)",
+                              hint_en="Minimum time between automatic replans. Manual replans are not limited."),
+    )
+    replan_daily_max: int = Field(
+        default=3, ge=0, le=20,
+        description="每天自动重排次数上限；0=不自动重排（手动仍可用）。",
+        json_schema_extra=_ui("每日自动重排上限","每天最多自动重排这么多次；0＝不自动重排（手动仍可用）。",11,
+                              label_en="Daily Auto Replan Limit",
+                              hint_en="Maximum automatic replans per day. 0 = no automatic replans (manual still works)."),
+    )
+    replan_latest_hour: int = Field(
+        default=23, ge=0, le=24,
+        description="到了该整点后不再自动重排；24=不限。",
+        json_schema_extra=_ui("自动重排截止时间（整点）","到了这个整点就不再自动重排，只保留手动；24＝不限。",12,
+                              label_en="Auto Replan Cutoff Hour",
+                              hint_en="No automatic replans from this hour on; 24 = no cutoff."),
     )
 
 
@@ -1154,6 +1221,26 @@ class LinkageSettings(PluginConfigBase):
             "参考图直发", "默认关闭。开启且已上传默认角色参考图（≤3 张）时，拍照/生活照场景不再只做文字引导，而是直接以参考图+当前日程场景向麦麦绘图提交图生图，成品自动发进会话；提交失败自动回退文字引导。",
             1, label_en="Persona Reference img2img",
             hint_en="With persona reference images uploaded, submit img2img directly using current schedule/scene. Off by default; falls back to text guidance on failure.",
+        ),
+    )
+    share_location: bool = Field(
+        default=True,
+        description="允许其他插件读取麦生活的时区与城市（只读公开接口 get_location），用于对齐「今天」与天气。",
+        json_schema_extra=_ui(
+            "允许其他插件读取时区与城市",
+            "默认开启。其他插件（如麦麦衣橱）可经公开接口读取「时间与天气」里的时区与城市，免去重复配置；只读，不含聊天或日程数据。关闭后接口返回 location_sharing_disabled。",
+            2, label_en="Share Timezone & City with Plugins",
+            hint_en="On by default. Other plugins may read the timezone and city via the public get_location API (read-only, no chat or schedule data). When off the API returns location_sharing_disabled.",
+        ),
+    )
+    wardrobe_enabled: bool = Field(
+        default=False,
+        description="启用麦麦衣橱联动：生图时读取衣橱的今日穿搭写进提示词，画面里的穿着与衣橱一致。需已安装麦麦衣橱插件（github.nethielchou.mai-wardrobe）。",
+        json_schema_extra=_ui(
+            "启用麦麦衣橱联动",
+            "默认关闭；需麦麦衣橱 v0.4.5 或更高版本。参考图直发与文字引导生图可使用当天的公开服饰、配色和妆发；未安装、无穿搭或读取失败都不影响生图。",
+            3, label_en="Wardrobe Linkage",
+            hint_en="Off by default; requires the mai-wardrobe plugin. Today's outfit from the wardrobe is added to image prompts. Falls back silently when unavailable.",
         ),
     )
 

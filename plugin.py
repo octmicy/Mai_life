@@ -1,4 +1,4 @@
-"""Mai_life v1.27.1 插件入口。"""
+"""Mai_life v1.28.0 插件入口。"""
 from __future__ import annotations
 
 from datetime import date,datetime,timedelta,timezone
@@ -33,6 +33,7 @@ from .life.life_state import LifeStateEngine
 from .life.memory_service import LUNAR_AVAILABLE,MemoryService
 from .life.proactive import ProactiveEngine
 from .life.rest_gate import BLOCK_REASON,RestGate
+from .life.schedule_replan import ReplanTriggers,remaining_lines,weather_flipped
 from .life.schedule_service import ScheduleService,hhmm
 from .messaging.adapter_compat import adapter_name,component_kind,component_text,group_identity,sender_identity
 from .messaging.command_catalog import build_command_usage_text
@@ -69,6 +70,13 @@ _DRAWPIC_GENERATION_TOOLS={DRAWPIC_DRAW_TOOL,DRAWPIC_EDIT_TOOL,"styled_draw"}
 _DRAWPIC_SUBMIT_API=f"{DRAWPIC_PLUGIN_ID}.drawpic_submit"    # 2.3.0+ 高级提交（原 drawpic_submit_v2）
 _DRAWPIC_REQUEST_API=f"{DRAWPIC_PLUGIN_ID}.drawpic_request"  # 2.3.0+ 按 request_id 只读找回（原 drawpic_request_v2）
 _DRAWPIC_MIN_VERSION="2.3.0"  # 参考图直发所需的最低版本；更早版本无统一 API
+# v1.28.0（Issue #39）：麦麦衣橱联动——读其公开接口取今日穿搭，写进生图提示词。
+WARDROBE_PLUGIN_ID="github.nethielchou.mai-wardrobe"
+_WARDROBE_OUTFIT_API=f"{WARDROBE_PLUGIN_ID}.get_today_outfit"
+_WARDROBE_PUBLIC_SLOTS=frozenset({"top","bottom","onepiece","set","outer","socks","shoes","wig","eyewear",
+                                  "jewelry","accessory","implant","cosmetics","perfume","prop"})
+WARDROBE_OUTFIT_TIMEOUT_SECONDS=2.5   # 单次读取上限：生图在后台任务里，不占消息 Hook 预算
+WARDROBE_OUTFIT_TTL_SECONDS=300       # 读取结果（含失败）的缓存时长
 # 强信号：明确的拍照/分享意图，直接引导。
 _MOMENT_PHOTO_RE=re.compile(r"拍[个张]?照|拍[一二三两]张|照片|自拍|随手拍|拍给你|给你看看?|发给你看|晒一?晒|再拍")
 # 弱信号：日常话题词，需快速模型确认后才引导（无模型时丢弃）。
@@ -83,6 +91,10 @@ MOMENT_JUDGE_WINDOW_MAX=2         # 冷却窗口内至多判定次数
 MAINTENANCE_SCHEDULE_TIMEOUT=120  # 日程框架生成
 MAINTENANCE_SCENE_TIMEOUT=90      # 场景细化
 MAINTENANCE_MEMORY_TIMEOUT=120    # 每日记忆（日记/日期/清理）
+# Issue #40：on_load / 热更新内单次宿主调用上限（秒）。宿主 plugin.reload 只等
+# runner_spawn_timeout_sec（默认 30 秒），超时后不回收状态，插件会永久停在「加载中」。
+ONLOAD_RPC_TIMEOUT=8
+ONLOAD_SOFT_BUDGET=12  # 从进入生命周期回调开始计时，所有非必需宿主读取共享，不逐项累加
 def _tool_definition_names(definitions:list[Any])->set[str]:
     """从 Planner 工具定义提取工具名：兼容 {"function":{"name":...}}（宿主序列化形态）与平铺 {"name":...}。"""
     names=set()
@@ -93,6 +105,32 @@ def _tool_definition_names(definitions:list[Any])->set[str]:
         names.add(name or str(item.get("name") or ""))
     names.discard("")
     return names
+
+
+def _wardrobe_outfit_summary(response:Any)->str:
+    """衣橱 v0.4.5 的业务信封：只取可见单品、妆发和色板，绝不把 reason/detail 等自由文本拼入生图。"""
+    if not isinstance(response,dict) or response.get("success") is not True:return ""
+    data=response.get("result")
+    if not isinstance(data,dict) or data.get("available") is not True or not isinstance(data.get("items"),list):return ""
+    def text(value:Any)->str:return " ".join(value[:200].split()) if isinstance(value,str) else ""
+    def hex_color(value:Any)->str:return value if isinstance(value,str) and re.fullmatch(r"#[0-9a-fA-F]{6}",value) else ""
+    clothes=[]
+    for item in data["items"]:
+        if not isinstance(item,dict) or text(item.get("slot")) not in _WARDROBE_PUBLIC_SLOTS:continue
+        name=text(item.get("name"))
+        if name:
+            shade=" ".join(filter(None,(text(item.get("color")),hex_color(item.get("hex")))))
+            clothes.append(f"{name}（{shade}）" if shade else name)
+    if not clothes:return ""
+    parts=["、".join(clothes)]; styling=data.get("styling")
+    if isinstance(styling,dict):
+        for key,label in (("hair","发型"),("makeup","妆容")):
+            value=text(styling.get(key))
+            if value:parts.append(f"{label}：{value}")
+    if isinstance(data.get("palette"),list):
+        palette="、".join(filter(None,(hex_color(value) for value in data["palette"][:6])))
+        if palette:parts.append(f"配色：{palette}")
+    return "；".join(parts)[:200]
 
 
 def _mood_label(value:float)->str:
@@ -264,8 +302,34 @@ def _creation_result_text(result:dict[str,Any])->str:
     if status=="low_energy":return "精力不足，先不创作。"
     if status=="schedule_busy":return "当前时段不适合创作。"
     if status=="no_inspiration":return "暂时没有想写的灵感。"
+    if status=="model_cooldown":return "模型刚才没写出正文，正在冷却，稍后会自动再试。"
     if status=="failed":return f"创作失败：{str(result.get('error') or '未知原因')}"
     return f"本次未创作（{status or '未知状态'}）"
+
+
+# v1.28.0（#38）：重排失败原因 → 给主人看的一句话；不在表里的原因原样带出。
+_REPLAN_ERRORS:dict[str,str]={
+    "not_ready":"服务还没准备好，稍后再试。",
+    "no_framework":"今天的日程还没生成，暂时没有可重排的内容。",
+    "nothing_left":"今天剩下的时间不多了，不需要重排。",
+    "model_unavailable":"日程模型当前不可用，稍后再试。",
+    "timeout":"模型响应超时，日程保持不变。",
+    "generation_failed":"模型没有给出可用的新安排，日程保持不变。",
+    "day_changed":"等待期间已跨日，没有改动任何一天的安排。",
+}
+_REPLAN_TRIGGER_ZH:dict[str,str]={"keyword":"消息","weather":"天气","quiet":"安静","manual":"手动"}
+_REPLAN_REJECTED_PREFIX="模型结果不合格："
+
+
+def _replan_result_text(result:dict[str,Any])->str:
+    """把重排结果翻译成中文回执；没生效时说明原因，并强调日程没被改动。"""
+    if result.get("success"):
+        return (f"已重排今天剩余时间的安排：{hhmm(int(result.get('from_minute') or 0))} 起 "
+                f"{int(result.get('nodes') or 0)} 个新安排，已发生的不变。")
+    error=str(result.get("error") or "")
+    if error.startswith(_REPLAN_REJECTED_PREFIX):
+        return f"重排没有生效：{error[len(_REPLAN_REJECTED_PREFIX):]}，日程保持不变。"
+    return f"重排没有生效：{_REPLAN_ERRORS.get(error,error[:120] or '未知原因')}"
 
 
 class _PayloadCache:
@@ -305,7 +369,7 @@ class MaiLifePlugin(MaiBotPlugin):
     _EDITABLE_DERIVED:ClassVar[dict[str,frozenset[str]]]={
         "plugin":frozenset({"version"}),
         "users":frozenset({"configured","enabled"}),
-        "linkage":frozenset({"drawpic_detected"}),
+        "linkage":frozenset({"drawpic_detected","wardrobe_detected"}),
         "rest_gate":frozenset({"night_window","nap_window","silence_minutes"}),
         "group":frozenset({"profiles","night_window","nap_window","gate_segment_types"}),
         "memory":frozenset({"date_reminder_lead_days"}),
@@ -337,6 +401,9 @@ class MaiLifePlugin(MaiBotPlugin):
         # Issue #26：未受理请求登记（会话→{day,request_id}）——RPC 结果未知时先查询原请求再决定是否重画。
         self._persona_ref_request:dict[str,dict[str,str]]={}
         self._drawpic_loaded:bool|None=None; self._drawpic_check_warned=False
+        # 麦麦衣橱联动运行态：加载探测、穿搭缓存 (过期时刻, 文本)、失败告警只发一次。
+        self._wardrobe_loaded:bool|None=None; self._wardrobe_outfit:tuple[float,str]=(0.0,"")
+        self._wardrobe_warned=False
         self._moment_hints:dict[str,dict[str,Any]]={}; self._moment_judges:dict[str,list[float]]={}
         self._continuity:Optional[ContinuityService]=None
         self._memory:Optional[MemoryService]=None
@@ -344,10 +411,15 @@ class MaiLifePlugin(MaiBotPlugin):
         self._group_observer:Optional[GroupObserver]=None; self._relay:Optional[RelayService]=None
         self._bookshelf:Optional[BookshelfService]=None; self._creation:Optional[CreationService]=None
         self._admin:Optional[AdminService]=None
+        # v1.28.0（#38）日程重排的触发编排：on_load 时按当时的模型/存储/配置接线，依赖都现取。
+        # _replan_busy：手动重排（指令/面板）进行中标志，防止连点排队重复重排；自动触发靠维护锁串行。
+        self._replan:Optional[ReplanTriggers]=None; self._replan_busy=False
         self._command_replies:Optional[CommandReplyService]=None
         # 后台循环与消息派生临时任务分开跟踪，互不阻塞取消。
         self._prompts=PromptBuilder(); self._tasks:list[asyncio.Task[Any]]=[]; self._transient:set[asyncio.Task[Any]]=set()
         self._personality=""; self._maintenance_lock=asyncio.Lock()
+        # 加载期超时的宿主调用标签（人格/会话流/模型健康/绘图联动），由后台首次维护补做。
+        self._soft_init_pending:set[str]=set()
         # 以下运行态只保存短期归因，不替代 SQLite 中可跨热重载恢复的事实记录。
         self._session_runtime:dict[str,dict[str,Any]]={}
         self._group_turns:dict[tuple[str,str],dict[str,Any]]={}
@@ -397,6 +469,7 @@ class MaiLifePlugin(MaiBotPlugin):
 
     async def on_load(self)->None:
         """初始化存储和全部服务，恢复中断状态后再启动后台循环。"""
+        deadline=time.monotonic()+ONLOAD_SOFT_BUDGET
         self._stopping=False
         self._active_tasks.update_retention(int(self.config.context.turn_expire_seconds))
         await self._active_tasks.reset()
@@ -422,12 +495,14 @@ class MaiLifePlugin(MaiBotPlugin):
         self._admin=AdminService(self._store,self.config)
         self._command_replies=CommandReplyService(self.ctx,self.ctx.logger)
         self._bedtime=BedtimeManager(self.ctx,self._store,self.config,self._env,self._state,self.ctx.logger)
-        # 完成配置、会话和模型健康同步后，消息 Hook 才会通过 _ready 进入增强主链。
+        self._replan=self._make_replan_triggers()
         await self._store.sync_users(self.config.users.profiles)
-        await self._refresh_personality(); await self._resolve_all_streams(); await self._llm.refresh_health()
-        await self._check_drawpic()
+        await self._sync_host_state(("人格","会话流","模型健康","绘图联动"),deadline=deadline)
         if self.config.plugin.enabled:
-            await self._maintenance_tick(allow_weather_network=False); self._start_tasks()
+            # Issue #40：首次维护放后台。当日框架缺失时 ensure_day 要跑模型（十几秒到两分钟），
+            # 同步等待会超过宿主加载超时；_maintenance_tick 幂等，后台跑完即与原行为等价。
+            self._start_tasks()
+            self._spawn_transient(self._initial_maintenance(),"mai-life-maintenance-initial")
             self._spawn_transient(self._env.refresh_weather(force=True),"mai-life-weather-initial")
         self.ctx.logger.info(f"[MaiLife] 麦生活 v{PLUGIN_VERSION} 加载完成")
 
@@ -452,8 +527,9 @@ class MaiLifePlugin(MaiBotPlugin):
         finally:self._reloading=False
 
     async def _apply_config_update(self,scope:str,config_data:dict[str,Any],version:str)->None:
-        if hasattr(self,"_payload_cache"):self._payload_cache.invalidate()
         """停止调度、按 scope 刷新对应服务引用、清理失效运行态，再按新开关恢复任务。"""
+        deadline=time.monotonic()+ONLOAD_SOFT_BUDGET
+        if hasattr(self,"_payload_cache"):self._payload_cache.invalidate()
         del config_data,version
         await self._stop_tasks()
         # 配置保存不得清空主动/转述任务注册表：WebUI 每次保存都重置会让进行中的任务失去归因。
@@ -472,18 +548,85 @@ class MaiLifePlugin(MaiBotPlugin):
                             self._bedtime):
                 if service:service.update_config(self.config)
             if self._store:await self._store.sync_users(self.config.users.profiles)
-            await self._check_drawpic()
             enabled_ids={str(profile.user_id) for profile in self.config.users.profiles if profile.enabled}
             self._session_runtime={session:item for session,item in self._session_runtime.items()
                                    if str(item.get("user_id") or "") in enabled_ids}
-        if scope=="bot":await self._refresh_personality()
-        if self._llm and scope in {"self","model"}:await self._llm.refresh_health()
-        await self._resolve_all_streams()
+        steps=["绘图联动"] if scope=="self" else ["人格"] if scope=="bot" else []
+        if scope in {"self","model"}:steps.append("模型健康")
+        await self._sync_host_state((*steps,"会话流"),deadline=deadline)
         if self.config.plugin.enabled:
-            await self._maintenance_tick(allow_weather_network=False); self._start_tasks()
+            # Issue #40：同 on_load——首次维护放后台，WebUI 保存配置不再被模型调用卡住。
+            self._start_tasks()
+            self._spawn_transient(self._initial_maintenance(),"mai-life-maintenance-config")
             if self._env and scope not in {"bot","model"}:
                 self._spawn_transient(self._env.refresh_weather(force=True),"mai-life-weather-config")
         self.ctx.logger.info(f"[MaiLife] 配置热更新完成 scope={scope}")
+
+    async def _bounded(self,coro:Any,label:str,timeout:float=ONLOAD_RPC_TIMEOUT)->Any:
+        """加载/热更新期的宿主调用限时（Issue #40）：超时只告警并登记，由 _retry_soft_init 在后台补做。
+
+        调用方按"返回 None = 本次没拿到"降级；取消（卸载）照常上抛。
+        """
+        self._soft_init_pending.add(label)
+        try:
+            value=await asyncio.wait_for(coro,timeout)
+        except TimeoutError:
+            self.ctx.logger.warning(f"[MaiLife] {label}超过 {timeout:.1f} 秒未返回，留待后台补做")
+        except Exception as exc:
+            self.ctx.logger.warning(f"[MaiLife] {label}初始化失败，留待后台补做: {exc}")
+        else:
+            self._soft_init_pending.discard(label)
+            return value
+        return None
+
+    async def _sync_host_state(self,steps:tuple[str,...],*,deadline:float|None=None)->None:
+        makers={"人格":self._refresh_personality,"会话流":self._resolve_all_streams,
+                "模型健康":self._llm.refresh_health if self._llm else None,"绘图联动":self._check_drawpic}
+        for label in steps:
+            maker=makers[label]
+            if maker is None:continue
+            timeout=ONLOAD_RPC_TIMEOUT if deadline is None else min(ONLOAD_RPC_TIMEOUT,deadline-time.monotonic())
+            if timeout<=0:
+                # 到截止点后不创建协程，剩余项目随下一次维护补做。
+                self._soft_init_pending.add(label)
+                continue
+            await self._bounded(maker(),label,timeout)
+
+    async def _retry_soft_init(self)->None:
+        """一个维护周期最多补做一轮，只有成功的项目才出列，超时或热更新取消留待下次。"""
+        if self._soft_init_pending:await self._sync_host_state(tuple(sorted(self._soft_init_pending)))
+
+    async def _initial_maintenance(self)->None:
+        """加载/热更新后的首次维护（Issue #40，后台执行）：补做超时的宿主调用 → 身体状态续算 → 完整维护链。
+
+        续算与维护链共用 _maintenance_lock 但分段持有：_maintenance_tick 内部自己拿锁，外层包着它会死锁。
+        """
+        try:
+            await self._retry_soft_init()
+            async with self._maintenance_lock:
+                await self._resync_state()
+            await self._maintenance_tick(allow_weather_network=False)
+        except asyncio.CancelledError:raise
+        except Exception as exc:
+            self.ctx.logger.error(f"[MaiLife] 初始维护异常: {exc}")
+
+    async def _resync_state(self)->None:
+        """加载后的第一时间身体状态续算：首次维护可能要先等日程生成的模型调用，不能让状态停在关机前。"""
+        if not self._ready:return
+        assert self._env
+        await self._advance_offline(self._env.now())
+
+    async def _advance_offline(self,now:datetime)->None:
+        """睡前流程 + 按日程边界离线推进（维护链与加载续算共用，按 last_updated_at 幂等）。"""
+        assert self._env and self._schedule and self._store and self._state
+        context=await self._schedule.context(now); state=await self._store.get_state()
+        last_updated=float(state.get("last_updated_at") or now.timestamp())
+        simulation_start=datetime.fromtimestamp(max(last_updated,(now-timedelta(hours=72)).timestamp()),tz=now.tzinfo)
+        # 睡前流程先于相位推进：静默刚达标时先更新 defer/回睡，advance 才不会按旧值提前睡过去。
+        if self._bedtime:await self._bedtime.tick(now)
+        # 离线推进按日程边界切片，睡眠、进餐和场景增量才能按真实顺序应用。
+        timeline=await self._schedule.state_timeline(simulation_start,now)
+        await self._state.advance_timeline(now,timeline,context.get("current"),context.get("scene"))
 
     def _spawn_transient(self,coro:Any,name:str)->None:
         """启动受生命周期管理的临时任务。"""
@@ -518,16 +661,19 @@ class MaiLifePlugin(MaiBotPlugin):
                 if next_run<=now:next_run+=timedelta(days=1)
                 await asyncio.sleep(max(1,(next_run-now).total_seconds()))
                 weather=await self._env.refresh_weather()
-                current=self._env.now(); memory_context=await self._memory.schedule_context(current)
-                await self._schedule.ensure_day(current,self._personality,self._env.weather_text(weather),force=True,
-                                                memory_context=memory_context,environment=self._env.snapshot(current))
+                async with self._maintenance_lock:
+                    current=self._env.now(); memory_context=await self._memory.schedule_context(current)
+                    await self._schedule.ensure_day(current,self._personality,self._env.weather_text(weather),force=True,
+                                                    memory_context=memory_context,environment=self._env.snapshot(current))
             except asyncio.CancelledError:raise
             except Exception as exc:self.ctx.logger.error(f"[MaiLife] 每日日程生成异常: {exc}")
 
     async def _maintenance_loop(self)->None:
         while True:
             try:
-                await asyncio.sleep(max(60,self.config.state.tick_interval_minutes*60)); await self._maintenance_tick()
+                await asyncio.sleep(max(60,self.config.state.tick_interval_minutes*60))
+                await self._retry_soft_init()
+                await self._maintenance_tick()
             except asyncio.CancelledError:raise
             except Exception as exc:self.ctx.logger.error(f"[MaiLife] 状态维护异常: {exc}")
 
@@ -589,6 +735,13 @@ class MaiLifePlugin(MaiBotPlugin):
             assert self._env and self._schedule and self._store and self._state and self._memory
             now=self._env.now()
             weather,memory_context=await self._maintenance_parallel(now,force_weather,allow_weather_network)
+            # Issue #38：天气翻转 / 主人安静 → 判定与重排都放后台任务，不占维护主链的时间；
+            # 真正改日程时再取维护锁，与本 tick 的 ensure_day/expand_due 串行。
+            current_weather=self._env.weather_text(weather)
+            if pending:=await self._replan_weather_pending(now,current_weather):
+                self._spawn_transient(self._replan_weather_job(now,pending,current_weather),"mai-life-replan-weather")
+            if int(self.config.schedule.replan_quiet_minutes or 0)>0:
+                self._spawn_transient(self._replan_quiet_job(now),"mai-life-replan-quiet")
             # Issue #20：日程/场景的 RPC 超时按配置放宽后，tick 外层超时随之抬高，避免外层先掐。
             rpc_seconds=max(0,int(getattr(self.config.models,"llm_rpc_timeout_ms",0) or 0))//1000
             schedule_timeout=max(MAINTENANCE_SCHEDULE_TIMEOUT,rpc_seconds+15)
@@ -609,14 +762,7 @@ class MaiLifePlugin(MaiBotPlugin):
                     timeout=scene_timeout)
             except TimeoutError:
                 self.ctx.logger.warning("[MaiLife] 场景细化超时，下一 tick 重试")
-            context=await self._schedule.context(now)
-            last_updated=float(state.get("last_updated_at") or now.timestamp())
-            simulation_start=datetime.fromtimestamp(max(last_updated,(now-timedelta(hours=72)).timestamp()),tz=now.tzinfo)
-            # 睡前流程先于相位推进：静默刚达标时先更新 defer/回睡，advance 才不会按旧值提前睡过去。
-            if self._bedtime:await self._bedtime.tick(now)
-            # 离线推进按日程边界切片，睡眠、进餐和场景增量才能按真实顺序应用。
-            timeline=await self._schedule.state_timeline(simulation_start,now)
-            await self._state.advance_timeline(now,timeline,context.get("current"),context.get("scene"))
+            await self._advance_offline(now)
             # 逐小时状态快照：INSERT OR IGNORE 保证每小时只落一条，供长期动力学统计。
             state_after=await self._store.get_state()
             await self._store.save_state_snapshot(now.timestamp(),state_after)
@@ -767,8 +913,12 @@ class MaiLifePlugin(MaiBotPlugin):
         location=str(state.get("current_location") or str(node.get("location") or "家里"))
         mood=_mood_label(float(state.get("mood_valence",0)))
         weather=EnvironmentService.weather_text(payload.get("weather") or {})
+        # v1.28.0（Issue #39）：衣橱今日穿搭（有则带，无则一字不提）。
+        outfit=str(payload.get("outfit") or "").strip()
         prompt=(f"{self._bot_name}的第一人称手机随手拍生活照：此刻正在{activity}（地点：{location}），"
-                f"天气{weather}，心情{mood}。保持参考图中的人物长相与特征，真实自然的生活感构图，画面里不要出现文字水印。")
+                f"天气{weather}，心情{mood}。"
+                +(f"今天的穿着：{outfit[:200]}。" if outfit else "")
+                +"保持参考图中的人物长相与特征，真实自然的生活感构图，画面里不要出现文字水印。")
         request=self._persona_ref_request.get(session_id) or {}
         if request.get("day")==day and request.get("state")=="unconfirmed":
             # Issue #26：上次提交结果未知——先按 request_id 查询原请求，再决定本次是否重画。
@@ -827,6 +977,8 @@ class MaiLifePlugin(MaiBotPlugin):
         """将异步回执写回发起消息的运行态，避免迟到回执影响新消息。"""
         accepted=False
         try:
+            # v1.28.0（Issue #39）：衣橱联动生效时取一次最新穿搭，随 payload 交给生图提示词；不改写原 payload。
+            if self._wardrobe_active():payload={**payload,"outfit":await self._wardrobe_outfit_text(force=True)}
             accepted=await self._submit_persona_ref_draw(session,payload,day)
         finally:
             request=self._persona_ref_request.get(session) or {}
@@ -866,7 +1018,8 @@ class MaiLifePlugin(MaiBotPlugin):
         """
         results=await asyncio.gather(
             self._env.refresh_weather(force=force_weather,allow_network=allow_weather_network),
-            self._check_drawpic() if self.config.linkage.drawpic_enabled else asyncio.sleep(0),
+            self._check_drawpic() if (self.config.linkage.drawpic_enabled or self.config.linkage.wardrobe_enabled) else asyncio.sleep(0),
+            self._wardrobe_outfit_text() if self._wardrobe_active() else asyncio.sleep(0),
             self._memory.schedule_context(now),
             self._settle_relationships(now),
             self._store.cleanup_runtime_records(
@@ -875,12 +1028,12 @@ class MaiLifePlugin(MaiBotPlugin):
             ),
             return_exceptions=True,
         )
-        labels=("天气刷新","绘图联动检测","记忆上下文","关系结算","运行记录清理")
+        labels=("天气刷新","绘图联动检测","衣橱穿搭读取","记忆上下文","关系结算","运行记录清理")
         for label,result in zip(labels,results):
             if isinstance(result,BaseException) and not isinstance(result,asyncio.CancelledError):
                 self.ctx.logger.warning(f"[MaiLife] 维护并行相失败（不阻塞主链）{label}: {result}")
         weather=results[0] if isinstance(results[0],dict) else {}
-        memory_context=results[2] if isinstance(results[2],dict) else {}
+        memory_context=results[3] if isinstance(results[3],dict) else {}
         return weather,memory_context
 
     async def _settle_relationships(self,now:datetime)->None:
@@ -935,19 +1088,52 @@ class MaiLifePlugin(MaiBotPlugin):
         if setter:setter(self._personality)
 
     async def _check_drawpic(self)->bool:
-        """检测麦麦绘图插件是否已注册；异常时限流告警并按未安装处理。"""
+        """检测联动插件是否已注册（麦麦绘图 / 麦麦衣橱）；异常时限流告警并按未安装处理。返回值只表示绘图。"""
         if not self.ctx:return False
         try:
             result=await self.ctx.component.list_loaded_plugins()
-            plugins=result if isinstance(result,list) else (result.get("plugins") or [] if isinstance(result,dict) else [])
-            loaded=DRAWPIC_PLUGIN_ID in [str(item) for item in plugins]
+            raw=result if isinstance(result,list) else (result.get("plugins") or [] if isinstance(result,dict) else [])
+            plugins=[str(item) for item in raw]
+            loaded=DRAWPIC_PLUGIN_ID in plugins
+            self._wardrobe_loaded=WARDROBE_PLUGIN_ID in plugins
         except Exception as exc:
-            loaded=False
+            loaded=False; self._wardrobe_loaded=False
             if not self._drawpic_check_warned:
                 self._drawpic_check_warned=True
                 self.ctx.logger.warning(f"[MaiLife] 麦麦绘图插件检测失败（本次运行内不再重复告警）: {type(exc).__name__}: {str(exc)[:160]}")
         self._drawpic_loaded=loaded
         return loaded
+
+    def _wardrobe_active(self)->bool:
+        """衣橱联动生效条件：开关开启且探测到衣橱已加载。"""
+        return bool(self.config.linkage.wardrobe_enabled and self._wardrobe_loaded is True)
+
+    async def _wardrobe_outfit_text(self,force:bool=False)->str:
+        """今日穿搭一句话（Issue #39）：读衣橱公开接口；未开启/未加载/读不到 → 空串，绝不影响生图主流程。
+
+        结果（含失败）缓存 WARDROBE_OUTFIT_TTL_SECONDS，避免每次生图都去撞一个不存在的接口；
+        force=True 供生图前取最新值（用户可能刚让它"换一身"）。
+        """
+        if not self._wardrobe_active():return ""
+        expires,text=self._wardrobe_outfit
+        if not force and expires>time.time():return text
+        try:
+            response=await asyncio.wait_for(self.ctx.api.call(_WARDROBE_OUTFIT_API,version="1"),timeout=WARDROBE_OUTFIT_TIMEOUT_SECONDS)
+            text=_wardrobe_outfit_summary(response)
+        except Exception as exc:
+            text=""
+            if not self._wardrobe_warned:
+                self._wardrobe_warned=True
+                self.ctx.logger.warning(f"[MaiLife] 读取麦麦衣橱今日穿搭失败（本次运行内不再重复告警）: {type(exc).__name__}: {str(exc)[:160]}")
+        text=text[:200]
+        self._wardrobe_outfit=(time.time()+WARDROBE_OUTFIT_TTL_SECONDS,text)
+        return text
+
+    def _wardrobe_outfit_note(self)->str:
+        """同步读取穿搭缓存，拼成提示词片段："，今日穿着：X"；无缓存则空串（文字引导在 Hook 内同步执行）。"""
+        if not self._wardrobe_active():return ""
+        expires,text=self._wardrobe_outfit
+        return f"，今日穿着：{text}" if text and expires>time.time() else ""
 
     async def _detect_moment_signal(self,user_id:str,text:str)->str:
         """对话信号预筛：photo=强信号直接引导；life=弱信号经快速模型确认；空=无。
@@ -1021,6 +1207,7 @@ class MaiLifePlugin(MaiBotPlugin):
         env=payload.get("environment") or {}
         festival=str(env.get("upcoming_festival") or env.get("day_type") or "")
         bot=self._bot_name
+        outfit=self._wardrobe_outfit_note()  # v1.28.0（Issue #39）：衣橱穿搭缓存，有则带进画面描述
         if conversation:
             # v1.26.0 参考图直发：开关开 + 参考图存在 + drawpic 已装配时，直接按参考图提交图生图
             # （当前日程场景拼 prompt，成品由 drawpic 自动发进会话）；提交失败回退文字引导。
@@ -1055,7 +1242,7 @@ class MaiLifePlugin(MaiBotPlugin):
             note=(f"\n【生活分享时刻】对方聊到了日常生活或拍照分享。如果自然贴题，{bot}可以调用「麦麦绘图」插件的"
                   f" draw 工具，把生活画面画成手机随手拍风格的照片发出去——取材优先从对话内容来（对方聊到的美食/"
                   f"宠物/外出等，画{bot}自己这边的版本），也可以结合{bot}此刻的状态（活动 {activity}、心情{mood}、"
-                  f"{weather}）；提示词用一句自然的中文画面描述，只画{bot}自己的画面。"
+                  f"{weather}{outfit}）；提示词用一句自然的中文画面描述，只画{bot}自己的画面。"
                   + (edit_hint.format(bot=bot) if DRAWPIC_EDIT_TOOL in _tool_definition_names(tool_definitions) else "")
                   + "边界：提示词不得包含对方"
                   "原话、昵称或身份信息；对方说要发真实照片时等对方发图，不要用生成图代替或抢先；draw 受理后是"
@@ -1064,7 +1251,7 @@ class MaiLifePlugin(MaiBotPlugin):
         else:
             location=str(state.get("current_location") or "家里")
             note=(f"\n【生活分享时刻】{bot}此刻的生活状态：{activity}（{location}），{weather}，"
-                  f"{festival}，心情{mood}。如果聊天自然合适，可以调用「麦麦绘图」插件的 draw 工具，把此刻"
+                  f"{festival}，心情{mood}{outfit}。如果聊天自然合适，可以调用「麦麦绘图」插件的 draw 工具，把此刻"
                   f"画成一张手机随手拍风格的生活照片分享给对方——提示词用一句自然的中文画面描述，只画{bot}"
                   "自己的画面。边界：提示词不得包含对方原话、昵称或身份信息；draw 受理后是后台异步生成、"
                   "完成后自动发进会话，自然回复即可、不要连续轮询 draw_status；一次最多一张；额度不足或失败时"
@@ -1400,6 +1587,9 @@ class MaiLifePlugin(MaiBotPlugin):
             self._memory.observe_message(uid,text,self._env.now(),source_message_id=mid),
             f"mai-life-date-{uid}",
         )
+        # Issue #38：主人的消息提到变化（加班/到家/下雨…）→ 后台判定是否重排今天剩余安排。
+        # 放在休息闸门之前：麦麦午睡时主人说「今晚加班不回来」，今天的安排也要跟着变。
+        self._replan_observe(user,text,mid)
         # 休息闸门最后执行；被阻断消息只写入一次性 backlog，不进入 Planner/Replyer。
         context=await self._schedule.context(self._env.now())
         gate_allowed,gate_reason=await self._rest.decide(uid,text,self._env.now(),context.get("current"),session_id=session,message_id=mid,media=media)
@@ -2171,10 +2361,26 @@ class MaiLifePlugin(MaiBotPlugin):
             return await self._send_command(kwargs,"只有私聊管理员可以手动执行创作判断。"+ADMIN_IDS_HINT)
         if not self._creation or not self._env or not self._store or not self._schedule:
             return await self._send_command(kwargs,"创作服务尚未初始化。")
-        now=self._env.now(); result=await self._creation.tick(
-            now,self._personality,await self._store.get_state(),await self._schedule.context(now),force=True,
-        )
-        return await self._send_command(kwargs,_creation_result_text(result))
+        # v1.28.0（Issue #36）：创作调用的 RPC 超时放宽后，整条流水线可能远超命令自身的预算。
+        # 配置类拒绝立即回执；真正要跑模型的创作放后台，完成后单独通知。
+        blocked=self._creation.preflight()
+        if blocked:return await self._send_command(kwargs,_creation_result_text({"status":blocked}))
+        now=self._env.now()
+        self._spawn_transient(self._create_now_job(kwargs,now),"mai-life-create-now")
+        return await self._send_command(kwargs,"已开始一次创作判断，完成后会通知你。")
+
+    async def _create_now_job(self,cmd_kwargs:dict[str,Any],now:datetime)->None:
+        """后台执行一次创作判断；完成后按原命令上下文回执结果。"""
+        try:
+            assert self._creation and self._store and self._schedule
+            result=await self._creation.tick(
+                now,self._personality,await self._store.get_state(),await self._schedule.context(now),force=True,
+            )
+            await self._send_command(cmd_kwargs,_creation_result_text(result))
+        except Exception as exc:
+            self.ctx.logger.error(f"[MaiLife] 立即创作失败: {exc}")
+            try:await self._send_command(cmd_kwargs,f"创作失败：{str(exc)[:120]}")
+            except Exception:self.ctx.logger.warning("[MaiLife] 立即创作失败回执发送失败")
 
     @Command(name="/麦麦转述",pattern=r"(?:/麦麦转述|/mai_relay)\s+(?P<group_id>\d+)\s+(?P<relay_content>.+)$",description="主人或管理员按 QQ 群号发起转述")
     async def cmd_relay(self,**kwargs:Any)->tuple[bool,str,int]:
@@ -2227,13 +2433,174 @@ class MaiLifePlugin(MaiBotPlugin):
         try:
             weather=await self._store.get_weather() or {"description":"天气未知"}
             memory_context=await self._memory.schedule_context(now)
-            nodes=await self._schedule.ensure_day(now,self._personality,self._env.weather_text(weather),force=True,
-                                                  memory_context=memory_context,environment=self._env.snapshot(now))
+            async with self._maintenance_lock:
+                nodes=await self._schedule.ensure_day(now,self._personality,self._env.weather_text(weather),force=True,
+                                                      memory_context=memory_context,environment=self._env.snapshot(now))
             await self._send_command(cmd_kwargs,f"已重新生成今日日程，共 {len(nodes)} 个节点。")
         except Exception as exc:
             self.ctx.logger.error(f"[MaiLife] 重生日程失败: {exc}")
             try:await self._send_command(cmd_kwargs,f"重新生成日程失败：{str(exc)[:120]}")
             except Exception:self.ctx.logger.warning("[MaiLife] 重生日程失败回执发送失败")
+
+    @Command(name="/麦麦重排今天",pattern=r"(?:/麦麦重排今天|/mai_replan_today)(?:\s+(?P<reason>[\s\S]+))?$",description="管理员重排今天剩余日程（可附原因）")
+    async def cmd_replan_today(self,**kwargs:Any)->tuple[bool,str,int]:
+        uid=str(kwargs.get("user_id") or "")
+        if not await self._command_access(kwargs) or not await self._is_owner_or_admin(uid):
+            return await self._send_command(kwargs,"只有私聊管理员可以重排今天的日程。"+ADMIN_IDS_HINT)
+        if not self._ready:return await self._send_command(kwargs,"服务尚未初始化。")
+        if self._replan_busy:return await self._send_command(kwargs,"上一次重排还在进行中，稍等它的结果。")
+        groups=kwargs.get("matched_groups") if isinstance(kwargs.get("matched_groups"),dict) else {}
+        reason=" ".join(str(groups.get("reason") or "").split())[:200]
+        # 重排要跑模型，可能远超命令的 RPC 上限：后台执行、立即回执，完成后单独通知（同 /麦麦重生日程）。
+        self._replan_busy=True
+        self._spawn_transient(self._replan_today_job(kwargs,self._env.now(),reason),"mai-life-replan-today")
+        return await self._send_command(kwargs,"已开始重排今天剩余时间的安排，完成后会通知你。")
+
+    async def _replan_today_job(self,cmd_kwargs:dict[str,Any],now:datetime,reason:str)->None:
+        """后台执行手动重排；完成后按原命令上下文回执结果。"""
+        try:
+            result=await self._run_replan("manual",reason or "主人在指令里手动重排",auto=False,now=now)
+            await self._send_command(cmd_kwargs,_replan_result_text(result))
+        except Exception as exc:
+            self.ctx.logger.error(f"[MaiLife] 手动重排日程失败: {exc}")
+            try:await self._send_command(cmd_kwargs,f"重排日程失败：{str(exc)[:120]}")
+            except Exception:self.ctx.logger.warning("[MaiLife] 手动重排失败回执发送失败")
+        finally:self._replan_busy=False
+
+    # ---- v1.28.0 剩余日程重排（Issue #38）：已发生的安排不动，只换「现在之后」----
+
+    def _make_replan_triggers(self) -> ReplanTriggers:
+        """触发编排接线：配置/模型/存储都从插件现取，热更新后读到的是新值。"""
+        return ReplanTriggers(
+            settings=lambda: self.config.schedule, llm=self._llm, logger=self.ctx.logger,
+            now=lambda: self._env.now(), auto_allowed=lambda: self._replan_auto_allowed(),
+            remaining=self._replan_remaining_text, bot_name=lambda: self._bot_name,
+            replan=lambda trigger, reason, auto=True: self._run_replan(trigger, reason, auto=auto),
+        )
+
+    async def _replan_remaining_text(self) -> str:
+        """「现在之后」的安排短文本，供模型判定参考；读失败按没有安排处理。"""
+        if not self._store or not self._env:return ""
+        now=self._env.now()
+        return remaining_lines(await self._store.get_framework(now.date().isoformat()),now.hour*60+now.minute)
+
+    def _replan_observe(self, user: dict[str, Any], text: str, mid: str) -> None:
+        """主人的消息 → 后台任务判定是否要重排；只看主人（朋友的消息不改动今天的安排）。"""
+        if not self._replan or str(user.get("role") or "")!="owner" or not text:return
+        self._spawn_transient(self._replan.from_message(str(user.get("user_id") or ""),text),
+                              f"mai-life-replan-{mid}")
+
+    def _replan_limit(self, meta: dict[str, Any], now: datetime) -> str:
+        """自动重排的限流结论：空串=放行，其余说明被哪一条拦下。"""
+        schedule=self.config.schedule
+        if not schedule.replan_enabled or int(schedule.replan_daily_max)<=0:return "disabled"
+        if int(meta.get("replan_count") or 0)>=int(schedule.replan_daily_max):return "daily_limit"
+        if now.hour>=int(schedule.replan_latest_hour):return "too_late"
+        last=float(meta.get("last_replan_at") or 0)
+        if last and now.timestamp()-last<int(schedule.replan_min_gap_minutes)*60:return "cooldown"
+        return ""
+
+    async def _replan_auto_allowed(self, now: datetime | None=None) -> bool:
+        """自动重排的廉价预检（不调模型）：判定前先确认额度，免得白花一次判定。"""
+        if not self._store or not self._env:return False
+        now=now or self._env.now()
+        return not self._replan_limit(await self._store.schedule_day_meta_get(now.date().isoformat()),now)
+
+    async def _run_replan(self, trigger: str, reason: str, *, auto: bool, now: datetime | None=None) -> dict[str, Any]:
+        """执行一次剩余日程重排并记账（模型判定由 ReplanTriggers 负责，不在这里做）。
+
+        auto=True 先过限流（每日上限 / 最小间隔 / 截止时间），手动不受限。任何一次尝试都刷新
+        last_replan_at（刚手动改完别马上又被自动改掉）；只有自动重排成功才计入每日次数。
+        """
+        if not self._ready:return {"success":False,"error":"not_ready"}
+        assert self._env and self._schedule and self._store and self._memory
+        requested=now or self._env.now(); day=requested.date().isoformat()
+        if auto and (limit:=self._replan_limit(await self._store.schedule_day_meta_get(day),requested)):
+            return {"success":False,"error":limit}
+        async with self._maintenance_lock:
+            now=self._env.now(); stamp=now.timestamp()
+            if now.date()!=requested.date():
+                await self._store.schedule_replan_log_add(day=day,created_at=stamp,trigger=trigger,reason=reason,
+                                                          status="failed",detail=_REPLAN_ERRORS["day_changed"])
+                return {"success":False,"error":"day_changed"}
+            meta=await self._store.schedule_day_meta_get(day)
+            if auto and (limit:=self._replan_limit(meta,now)):return {"success":False,"error":limit}
+            rpc_seconds=max(0,int(getattr(self.config.models,"llm_rpc_timeout_ms",0) or 0))//1000
+            try:
+                weather_text=self._env.weather_text(await self._store.get_weather() or {})
+                result=await asyncio.wait_for(
+                    self._schedule.replan_remaining(
+                        now,self._personality,weather_text,trigger=trigger,reason=reason,
+                        memory_context=await self._memory.schedule_context(now),environment=self._env.snapshot(now)),
+                    timeout=max(MAINTENANCE_SCHEDULE_TIMEOUT,rpc_seconds+15))
+            except TimeoutError:
+                result={"success":False,"error":"timeout"}
+            except Exception as exc:
+                self.ctx.logger.warning(f"[MaiLife] 重排生成失败: {exc}")
+                result={"success":False,"error":"generation_failed"}
+            if result.get("success") and auto:
+                await self._store.schedule_day_meta_bump_replan(day,stamp)
+            else:
+                await self._store.schedule_day_meta_set(day,last_replan_at=stamp)
+            detail=(f"{hhmm(int(result.get('from_minute') or 0))} 起重排：保留 {int(result.get('kept') or 0)} 个已发生的安排，"
+                    f"新安排 {int(result.get('nodes') or 0)} 个" if result.get("success")
+                    else str(result.get("error") or "unknown")[:300])
+            await self._store.schedule_replan_log_add(day=day,created_at=stamp,trigger=trigger,reason=reason,
+                                                      status="ok" if result.get("success") else "failed",detail=detail)
+            if result.get("success"):
+                # 框架已经写入且记账，细化失败不能让面板把这次重排报为失败。
+                try:
+                    await asyncio.wait_for(self._schedule.expand_due(now,await self._store.get_framework(day),
+                                           await self._store.get_state(),weather_text),
+                                           timeout=max(MAINTENANCE_SCENE_TIMEOUT,rpc_seconds+10))
+                except Exception as exc:
+                    self.ctx.logger.warning(f"[MaiLife] 重排后场景未细化，下一 tick 重试: {type(exc).__name__}: {exc}")
+        if result.get("success"):
+            self.ctx.logger.info(f"[MaiLife] 日程重排成功 trigger={trigger} detail={detail}")
+        else:
+            self.ctx.logger.warning(f"[MaiLife] 日程重排未生效 trigger={trigger} reason={str(result.get('error') or '')}")
+        return result
+
+    async def _replan_weather_pending(self, now: datetime, current: str) -> str:
+        """天气相对生成今天日程时翻转、且自动重排额度可用 → 返回生成时的天气，否则空串。"""
+        schedule=self.config.schedule
+        if not (self._replan and self._store and schedule.replan_enabled and schedule.replan_weather_enabled):return ""
+        generated_with=str((await self._store.schedule_day_meta_get(now.date().isoformat())).get("weather_text") or "")
+        if not weather_flipped(generated_with,current):return ""
+        return generated_with if await self._replan_auto_allowed(now) else ""
+
+    async def _replan_weather_job(self, now: datetime, generated_with: str, current: str) -> None:
+        """天气翻转后的判定与重排（后台任务）。给出明确结论（已重排 / 不用改）才算消化了这次翻转；
+        判定没做成时保留依据，下一个 tick 再判。"""
+        if not self._store or not self._replan:return
+        try:
+            status=await self._replan.from_weather(generated_with,current)
+            if status in {"replanned","judge_no"}:
+                await self._store.schedule_day_meta_set(now.date().isoformat(),weather_text=current[:120])
+            elif status not in {"limit",""}:
+                self.ctx.logger.warning(f"[MaiLife] 天气翻转重排未完成 status={status}")
+        except asyncio.CancelledError:raise
+        except Exception as exc:self.ctx.logger.warning(f"[MaiLife] 天气翻转重排异常: {exc}")
+
+    async def _replan_quiet_job(self, now: datetime) -> None:
+        """主人安静了一段时间（默认关闭）：回看其最近消息，让模型判断要不要调整剩下的安排。"""
+        schedule=self.config.schedule
+        if not (self._replan and self._store and schedule.replan_enabled and int(schedule.replan_quiet_minutes or 0)>0):
+            return
+        try:
+            # 多个主人时只看最近说话的那一个：安静触发关心的是「刚还在、现在不在」的那段对话。
+            owner=max((user for user in await self._store.list_users() if str(user.get("role") or "")=="owner"),
+                      key=lambda user: float(user.get("last_user_message_at") or 0),default=None)
+            last=float((owner or {}).get("last_user_message_at") or 0)
+            if last<=0:return
+            uid=str(owner.get("user_id") or "")
+            status=await self._replan.from_quiet(
+                uid,last,await self._store.interactions_since(uid,since=now.timestamp()-6*3600,limit=5),
+                now_ts=now.timestamp())
+            if status not in {"","limit"}:
+                self.ctx.logger.info(f"[MaiLife] 安静触发判定 user={uid} status={status}")
+        except asyncio.CancelledError:raise
+        except Exception as exc:self.ctx.logger.warning(f"[MaiLife] 安静触发重排异常: {exc}")
 
     @Command(name="/麦麦休息测试",pattern=r"(?:/麦麦休息测试|/mai_rest_test)(?=\s|$)",description="管理员查看休息闸门状态")
     async def cmd_rest_test(self,**kwargs:Any)->tuple[bool,str,int]:
@@ -2435,6 +2802,28 @@ class MaiLifePlugin(MaiBotPlugin):
         clean_media=[str(item)[:40] for item in media if item is not None and str(item).strip()] if isinstance(media,list) else ["text"]
         return self._env.snapshot(platform=platform,adapter=adapter,chat_type=chat_type,media=clean_media or ["text"]) if self._env else {}
 
+    @API(name="get_location",description="只读：麦生活所在时区与城市（供联动插件对齐「今天」与天气）",version="1",public=True)
+    async def api_get_location(self,**kwargs:Any)->dict[str,Any]:
+        """Issue #39：麦麦衣橱等联动插件按插件 ID 调用；可由「允许其他插件读取时区与城市」关闭。
+
+        只回时区、城市，以及天气缓存里已解析的城市坐标（没有则为空）；不含聊天、日程或任何用户数据。
+        """
+        if not self.config.linkage.share_location:
+            return {"success":False,"error":"location_sharing_disabled","data":None}
+        now=self._env.now() if self._env else datetime.now(self._schedule_tz())
+        weather=await self._store.get_weather() if self._store else {}
+        weather=weather if isinstance(weather,dict) else {}
+        latitude=weather.get("latitude"); longitude=weather.get("longitude")
+        offset=now.strftime("%z")
+        return {"success":True,"error":None,"data":{
+            "timezone":self._schedule_tz_name(),
+            "utc_offset":f"{offset[:3]}:{offset[3:]}" if offset else "",
+            "city":str(self.config.environment.city or "").strip(),
+            "resolved_name":str(weather.get("location_name") or ""),
+            "latitude":float(latitude) if isinstance(latitude,(int,float)) else None,
+            "longitude":float(longitude) if isinstance(longitude,(int,float)) else None,
+            "local_date":now.date().isoformat(),"local_time":now.strftime("%H:%M")}}
+
     @API(name="create_proactive_opportunity",description="创建外部主动分享契机",version="1",public=True)
     async def api_create_opportunity(self,topic:str="",motive:str="",weight:float=0.5,expires_minutes:int=120,**kwargs:Any)->dict[str,Any]:
         clean_topic=" ".join(str(topic or "").replace("\x00","").split())[:160]
@@ -2518,7 +2907,10 @@ class MaiLifePlugin(MaiBotPlugin):
                          "defer_until":_hhmm_text(sleep.get("sleep_defer_until"),now),
                          "started_at":_hhmm_text(sleep.get("started_at"),now)},
                 "linkage":{"drawpic_enabled":bool(self.config.linkage.drawpic_enabled),
-                           "drawpic_detected":self._drawpic_loaded is True},
+                           "drawpic_detected":self._drawpic_loaded is True,
+                           "share_location":bool(self.config.linkage.share_location),
+                           "wardrobe_enabled":bool(self.config.linkage.wardrobe_enabled),
+                           "wardrobe_detected":self._wardrobe_loaded is True},
                 "services":{"llm_health":self._llm.health_error or "正常",
                             "available_tasks":"、".join(sorted(self._llm.available_tasks)) or "无",
                             "background_tasks":len(self._tasks),
@@ -2813,9 +3205,57 @@ class MaiLifePlugin(MaiBotPlugin):
     async def webui_schedule_regenerate_today(self,**kwargs:Any)->dict[str,Any]:
         try:
             if not (self._store and self._env and self._schedule):return {"success":False,"error":"not_ready"}
-            now=self._env.now(); weather=await self._store.get_weather() or {}
-            nodes=await self._schedule.ensure_day(now,self._personality,self._env.weather_text(weather),force=True)
-            return {"success":True,"count":len(nodes),"report":self._schedule.last_generation_report()}
+            async with self._maintenance_lock:
+                now=self._env.now(); weather=await self._store.get_weather() or {}
+                nodes=await self._schedule.ensure_day(now,self._personality,self._env.weather_text(weather),force=True)
+                return {"success":True,"count":len(nodes),"report":self._schedule.last_generation_report()}
+        except Exception as exc:
+            return {"success":False,"error":f"{type(exc).__name__}: {exc}"[:200]}
+
+    @API(name="webui_schedule_replan_today",description="WebUI 日程：重排今天剩余时间（已发生的不变）",version="1",public=False)
+    async def webui_schedule_replan_today(self,reason:str="",**kwargs:Any)->dict[str,Any]:
+        try:
+            if not (self._store and self._env and self._schedule):return {"success":False,"error":"not_ready"}
+            if self._replan_busy:return {"success":False,"error":"busy"}
+            text=" ".join(str(reason or "").split())[:200]
+            # 重排要跑模型（十几秒到两分钟），超过面板动作的 RPC 上限：后台执行，页面轮询重排记录看结果。
+            self._replan_busy=True
+            self._spawn_transient(self._replan_webui_job(self._env.now(),text),"mai-life-replan-webui")
+            return {"success":True,"started":True}
+        except Exception as exc:
+            return {"success":False,"error":f"{type(exc).__name__}: {exc}"[:200]}
+
+    async def _replan_webui_job(self,now:datetime,reason:str)->None:
+        """后台执行面板发起的手动重排；结果由 _run_replan 落进重排记录，页面轮询即可看到。"""
+        try:
+            await self._run_replan("manual",reason or "主人在面板上手动重排",auto=False,now=now)
+        except Exception as exc:
+            self.ctx.logger.error(f"[MaiLife] 面板重排日程失败: {exc}")
+        finally:
+            self._replan_busy=False
+
+    @API(name="webui_schedule_replan_log",description="WebUI 日程：最近的重排记录与今日自动重排额度",version="1",public=False)
+    async def webui_schedule_replan_log(self,**kwargs:Any)->dict[str,Any]:
+        try:
+            if not (self._store and self._env):return {"success":False,"error":"not_ready"}
+            now=self._env.now(); schedule=self.config.schedule
+            meta=await self._store.schedule_day_meta_get(now.date().isoformat())
+            items=[]
+            for row in await self._store.schedule_replan_log_recent("",limit=8):
+                stamp=float(row.get("created_at") or 0); trigger=str(row.get("trigger") or "")
+                items.append({"created_at":stamp,
+                              "time":datetime.fromtimestamp(stamp,tz=now.tzinfo).strftime("%m-%d %H:%M"),
+                              "trigger":trigger,"trigger_zh":_REPLAN_TRIGGER_ZH.get(trigger,"其他"),
+                              "reason":str(row.get("reason") or ""),"status":str(row.get("status") or ""),
+                              "detail":str(row.get("detail") or "")})
+            last=float(meta.get("last_replan_at") or 0)
+            return {"success":True,"items":items,
+                    "today":{"replan_count":int(meta.get("replan_count") or 0),
+                             "daily_max":int(schedule.replan_daily_max),
+                             "last_replan_at":datetime.fromtimestamp(last,tz=now.tzinfo).strftime("%H:%M") if last else "",
+                             "min_gap_minutes":int(schedule.replan_min_gap_minutes),
+                             "auto_enabled":_switch(bool(schedule.replan_enabled and schedule.replan_daily_max>0)),
+                             "weather_text":str(meta.get("weather_text") or "")}}
         except Exception as exc:
             return {"success":False,"error":f"{type(exc).__name__}: {exc}"[:200]}
 
@@ -3132,7 +3572,10 @@ class MaiLifePlugin(MaiBotPlugin):
                     "environment":{"timezone":str(cfg.environment.timezone),"city":str(cfg.environment.city),
                                    "weather_refresh_minutes":int(cfg.environment.weather_refresh_minutes)},
                     "linkage":{"drawpic_enabled":_switch(cfg.linkage.drawpic_enabled),
-                               "drawpic_detected":_switch(self._drawpic_loaded is True)},
+                               "drawpic_detected":_switch(self._drawpic_loaded is True),
+                               "share_location":_switch(cfg.linkage.share_location),
+                               "wardrobe_enabled":_switch(cfg.linkage.wardrobe_enabled),
+                               "wardrobe_detected":_switch(self._wardrobe_loaded is True)},
                     "context":{"enabled":_switch(cfg.context.enabled),
                                "continuity_enabled":_switch(cfg.context.continuity_enabled),
                                "continuity_interval_minutes":int(cfg.context.continuity_interval_minutes),
@@ -3215,7 +3658,16 @@ class MaiLifePlugin(MaiBotPlugin):
                                 "template_file":str(cfg.schedule.template_file),
                                 "detailed_schedule":_switch(cfg.schedule.detailed_schedule),
                                 "persona_schedule_hint":str(cfg.schedule.persona_schedule_hint),
-                                "template_status":(self._schedule.template_status() if self._schedule else "missing")},
+                                "template_status":(self._schedule.template_status() if self._schedule else "missing"),
+                                # v1.28.0（#38）：今天剩余日程重排。关键词是列表，只读展示，经宿主配置页编辑。
+                                "replan_enabled":_switch(cfg.schedule.replan_enabled),
+                                "replan_keywords":"、".join(str(item) for item in cfg.schedule.replan_keywords),
+                                "replan_judge_enabled":_switch(cfg.schedule.replan_judge_enabled),
+                                "replan_quiet_minutes":int(cfg.schedule.replan_quiet_minutes),
+                                "replan_weather_enabled":_switch(cfg.schedule.replan_weather_enabled),
+                                "replan_min_gap_minutes":int(cfg.schedule.replan_min_gap_minutes),
+                                "replan_daily_max":int(cfg.schedule.replan_daily_max),
+                                "replan_latest_hour":int(cfg.schedule.replan_latest_hour)},
                     "proactive":{"enabled":_switch(cfg.proactive.enabled),
                                  "patrol_interval_minutes":int(cfg.proactive.patrol_interval_minutes),
                                  "min_interval_minutes":int(cfg.proactive.min_interval_minutes),

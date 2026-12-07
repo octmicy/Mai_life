@@ -24,6 +24,7 @@ COMMAND_CASES:dict[str,tuple[str,str]]={
     "/麦麦配置":("/麦麦配置","/mai_config"),
     "/麦麦帮助":("/麦麦帮助","/mai_help"),
     "/麦麦重生日程":("/麦麦重生日程","/mai_regenerate_schedule"),
+    "/麦麦重排今天":("/麦麦重排今天","/mai_replan_today"),
     "/麦麦休息测试":("/麦麦休息测试","/mai_rest_test"),
 }
 
@@ -85,9 +86,10 @@ class CommandCatalogTests(unittest.TestCase):
         catalog={item.command.split()[0] for section in COMMAND_SECTIONS for item in section.items}
         components=MaiLifePlugin().get_components()
         registered={str(item.get("name") or "") for item in components if item.get("type")=="COMMAND"}
-        # v1.23.0 精简指令集后的口径：目录 9 项 + 菜单双名（/麦麦、/麦麦帮助）= 注册 11 条。
+        # v1.23.0 精简指令集后的口径：目录 9 项 + 菜单双名（/麦麦、/麦麦帮助）= 注册 11 条；
+        # v1.28.0（#38）新增 /麦麦重排今天：目录 10 项 = 注册 12 条。
         self.assertEqual(catalog|{"/麦麦","/麦麦帮助"},registered)
-        self.assertEqual(len(catalog),9); self.assertEqual(len(registered),11)
+        self.assertEqual(len(catalog),10); self.assertEqual(len(registered),12)
         text=build_command_usage_text()
         for command in catalog:self.assertIn(command,text)
         self.assertNotIn("/mai",text)
@@ -124,7 +126,7 @@ class CommandCatalogTests(unittest.TestCase):
 
     def test_manifest_declares_browse_web_image_and_stream_capabilities(self):
         manifest=json.loads((Path(__file__).parents[1]/"_manifest.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(manifest["version"],"1.27.1")
+        self.assertEqual(manifest["version"],"1.28.0")
         # v1.24.0 移除网页截图工具后，send.image 消费者是绘图联动（drawpic）转发的图片。
         self.assertIn("send.image",manifest["capabilities"])
         self.assertIn("chat.get_all_streams",manifest["capabilities"])

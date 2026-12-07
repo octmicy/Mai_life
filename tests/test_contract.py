@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sysconfig
 import tempfile
 import time
 import tomllib
@@ -25,11 +26,30 @@ WEBUI_API_NAMES=("webui_status_overview","webui_status_history",
 
 
 class ContractTests(unittest.TestCase):
+    def test_webui_declaration_binds_only_registered_apis(self):
+        """Custom Pages v2 要由宿主读取 HTML 后校验；查询和操作都必须命中实际注册的 API 版本。"""
+        root=Path(__file__).parents[1]
+        host=Path(os.environ.get("MAIBOT_ROOT") or sysconfig.get_path("purelib"))
+        schema_path=host/"src/plugin_runtime/webui_schema.py"
+        if not schema_path.is_file():self.skipTest("未找到宿主 schema，可用 MAIBOT_ROOT 指向宿主根目录")
+        spec=importlib.util.spec_from_file_location("webui_schema",schema_path)
+        schema=importlib.util.module_from_spec(spec); spec.loader.exec_module(schema)
+        extension=schema.load_webui_extension(str(root))
+        self.assertIsNotNone(extension)
+        registered={(item["name"],item["metadata"]["version"]) for item in MaiLifePlugin().get_components()
+                    if item["type"]=="API"}
+        self.assertEqual({page.id for page in extension.pages},{"overview","life","system"})
+        for page in extension.pages:
+            self.assertEqual(page.mode,"custom")
+            for bindings in (page.queries,page.actions):
+                for alias,binding in bindings.items():
+                    self.assertIn((binding.api,binding.version),registered,f"{page.id}.{alias} 绑定未注册的 API/版本")
+
     def test_host_search_release_contract_is_synchronized(self):
         root=Path(__file__).parents[1]
         manifest=json.loads((root/"_manifest.json").read_text(encoding="utf-8-sig"))
         requirements=(root/"requirements.txt").read_text(encoding="utf-8")
-        self.assertEqual(manifest["version"],"1.27.1")
+        self.assertEqual(manifest["version"],"1.28.0")
         # v1.24.0 联网全面走宿主统一服务：声明 web.search/web.fetch 能力，不再依赖 Playwright。
         self.assertIn("web.search",manifest["capabilities"])
         self.assertIn("web.fetch",manifest["capabilities"])
@@ -40,7 +60,7 @@ class ContractTests(unittest.TestCase):
         from Mai_life.config import PLUGIN_VERSION
         from Mai_life.information.http_client import _USER_AGENT
         root=Path(__file__).parents[1]
-        self.assertEqual(PLUGIN_VERSION,"1.27.1")
+        self.assertEqual(PLUGIN_VERSION,"1.28.0")
         self.assertIn(f"Mai_life/{PLUGIN_VERSION}",_USER_AGENT)
         self.assertNotIn("1.9.2",_USER_AGENT)
         # 管理概览与入口的显示版本必须统一为当前版本号，不允许残留旧版本号。
@@ -125,7 +145,7 @@ class ContractTests(unittest.TestCase):
     def test_sdk_components_registered(self):
         plugin=MaiLifePlugin(); components=plugin.get_components()
         names={str(item.get("name") or "") for item in components}
-        for expected in {"/麦麦","/麦麦帮助","/麦麦状态","/麦麦配置","/麦麦休息测试","/麦麦添加日期","/麦麦删除日期","/麦麦确认日期","/麦麦立即创作","/麦麦转述","/麦麦重生日程","mai_life_web_search","get_life_state","get_current_scene","admin_snapshot","mai_life_management",*WEBUI_API_NAMES}:
+        for expected in {"/麦麦","/麦麦帮助","/麦麦状态","/麦麦配置","/麦麦休息测试","/麦麦添加日期","/麦麦删除日期","/麦麦确认日期","/麦麦立即创作","/麦麦转述","/麦麦重生日程","/麦麦重排今天","mai_life_web_search","get_life_state","get_current_scene","get_location","admin_snapshot","mai_life_management",*WEBUI_API_NAMES}:
             self.assertIn(expected,names)
         self.assertFalse(any(name.startswith("/mai") for name in names))
         self.assertNotIn("/麦麦技能",names)
@@ -262,31 +282,6 @@ class WebuiApiContractTests(unittest.IsolatedAsyncioTestCase):
         for name in WEBUI_API_NAMES:
             self.assertEqual(await getattr(bare,name)(),{"success":False,"error":"not_ready"},name)
 
-    async def test_webui_declaration_binds_only_registered_apis(self):
-        """webui.json 的每个查询都必须绑定本插件已注册的 @API，且页面/组件不越协议上限。"""
-        root=Path(__file__).parents[1]
-        schema_path=Path(os.environ.get("MAIBOT_ROOT") or "")/"src/plugin_runtime/webui_schema.py"
-        if not schema_path.exists():self.skipTest("未提供 MAIBOT_ROOT，跳过宿主 schema 校验")
-        spec=importlib.util.spec_from_file_location("webui_schema",schema_path)
-        schema=importlib.util.module_from_spec(spec); spec.loader.exec_module(schema)
-        extension=schema.WebUIExtension.model_validate(json.loads((root/"webui.json").read_text(encoding="utf-8-sig")))
-        registered={str(item.get("name") or "") for item in self.plugin.get_components()
-                    if item.get("type")=="API"}
-        self.assertLessEqual(len(extension.pages),20)
-        for page in extension.pages:
-            self.assertLessEqual(len(page.queries),10)
-            self.assertEqual(page.actions,{},"WebUI 只做只读查询，不声明 actions")
-            for alias,binding in page.queries.items():
-                self.assertIn(binding.api,registered,f"{page.id}.{alias} 绑定未注册 API {binding.api}")
-                self.assertEqual(binding.version,"1")
-            stack=[(node,1) for node in page.content]; count=0
-            while stack:
-                node,depth=stack.pop(); count+=1
-                self.assertLessEqual(depth,8); self.assertLessEqual(count,200)
-                if node.type=="table":self.assertLessEqual(len(node.columns),50)
-                if node.type=="chart":self.assertTrue(node.value.field)
-                stack.extend((child,depth+1) for child in node.children)
-
     async def test_webui_status_overview_keys_are_literal(self):
         data=await self.plugin.webui_status_overview()
         self.assertEqual(set(data),{"generated_at","bot_name","version","state","schedule","weather",
@@ -296,7 +291,8 @@ class WebuiApiContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(data["schedule"]),{"current","next","next_summary","scene"})
         self.assertEqual(set(data["sleep"]),{"phase_zh","kind_zh","grace_until","woken_count",
                                              "last_event","defer_until","started_at"})
-        self.assertEqual(set(data["linkage"]),{"drawpic_enabled","drawpic_detected"})
+        self.assertEqual(set(data["linkage"]),{"drawpic_enabled","drawpic_detected","share_location",
+                                               "wardrobe_enabled","wardrobe_detected"})
         self.assertEqual(set(data["services"]),{"llm_health","available_tasks","background_tasks","active_bursts",
                                                 "active_groups","users_summary","diary_last_day","narrative_note",
                                                 "news_count","exploration_count","search_history_count","last_failure",
@@ -530,7 +526,10 @@ class WebuiApiContractTests(unittest.IsolatedAsyncioTestCase):
                                                "proactive_share_enabled","context_item_limit",
                                                "news_enabled","news_daily_max","search_enabled","search_daily_max"})
         # 布尔一律翻成「开启/关闭」，不出现裸布尔；数值型参数与 version 不参与该检查。
-        switch_fields={"linkage":{"drawpic_enabled","drawpic_detected"},
+        switch_fields={"linkage":{"drawpic_enabled","drawpic_detected",
+                                  "share_location","wardrobe_enabled","wardrobe_detected"},
+                       "schedule":{"detailed_schedule","replan_enabled","replan_judge_enabled",
+                                   "replan_weather_enabled"},
                        "group":{"gate_enabled","turn_enabled","relay_enabled","owner_group_to_private_enabled",
                         "catchup_enabled","catchup_reply_enabled"},
                        "context":{"enabled","continuity_enabled","outbound_turn_guard"},

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import random
 import re
 import time
@@ -17,6 +18,70 @@ from .schedule_replan import (
 )
 
 _ALLOWED={"meal","work","study","travel","leisure","sleep","nap","rest"}
+
+
+def _shareability_number(value: Any, default: float) -> float:
+    """把 shareability 归一为 0~1；bool/None/非法值一律回默认，绝不让 True 变 1.0。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, number))
+
+
+def _shareability_problem(raw: Any) -> str:
+    """返回拒绝原因；空串表示通过。只拦截明确的塌缩，不误伤正常的低分享日。"""
+    if not isinstance(raw, list):
+        return ""
+    values: list[float] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if "shareability" not in item:
+            return "shareability 缺失"
+        value = item["shareability"]
+        if isinstance(value, bool):
+            return "shareability 不能是布尔值"
+        if not isinstance(value, (int, float)):
+            return "shareability 必须是数字"
+        number = float(value)
+        if not math.isfinite(number) or not (0.0 <= number <= 1.0):
+            return "shareability 必须在 0~1"
+        values.append(number)
+    if len(values) < 3:
+        return ""
+    if all(value in (0.0, 1.0) for value in values):
+        return "shareability 整列只有 0/1"
+    if len(values) >= 5 and len(set(values)) == 1 and values[0] == 0.3:
+        return "shareability 整列等于默认值"
+    return ""
+
+
+_USER_CLAIM_RE = re.compile(r"(主人|用户|你|您)")
+_SAFE_SCENES = {
+    "sleep": "正在安静地休息",
+    "meal": "正在慢慢吃东西",
+    "work": "正在忙手头的工作",
+    "study": "正在看书或整理笔记",
+    "travel": "正在路上",
+    "leisure": "正在做自己的事",
+    "nap": "正在小憩",
+    "rest": "正在放松",
+}
+
+
+def _scene_has_user_claim(item: Any) -> bool:
+    """场景/机会是否替主人或用户编造了行为；第三方交给提示词约束，不做硬拦。"""
+    if not isinstance(item, dict):
+        return False
+    parts = [str(item.get("scene") or "")]
+    for opportunity in item.get("opportunities") or []:
+        if isinstance(opportunity, dict):
+            parts.append(str(opportunity.get("topic") or ""))
+            parts.append(str(opportunity.get("motive") or ""))
+    return bool(_USER_CLAIM_RE.search(" ".join(parts)))
 
 
 def node_id(day: str, start_minute: int, end_minute: int, kind: str, summary: str) -> str:
@@ -285,7 +350,7 @@ class ScheduleService:
                           "summary":str(n.get("summary") or "固定安排")[:160],
                           "location":str(n.get("location") or "家里")[:80],
                           "energy_load":energy,
-                          "shareability":max(0.0,min(1.0,float(n.get("shareability") or 0.1))),
+                          "shareability":_shareability_number(n.get("shareability"),0.1),
                           "_fixed":True})
         if not fixed:return nodes
         # 自由节点被固定区间裁切：完全覆盖则丢弃，部分重叠则收缩到固定区间之外。
@@ -341,7 +406,7 @@ class ScheduleService:
                 if not end:end=hhmm(int(n.get("end_minute") or 0))
                 out.append({"start":start,"end":end,"kind":str(n.get("kind") or "leisure"),
                             "summary":str(n.get("summary") or ""),"location":str(n.get("location") or "家里"),
-                            "energy_load":float(n.get("energy_load") or 0),"shareability":float(n.get("shareability") or 0.3),
+                            "energy_load":float(n.get("energy_load") or 0),"shareability":_shareability_number(n.get("shareability"),0.3),
                             "time_fixed":bool(n.get("time_fixed")),"content_fixed":bool(n.get("content_fixed"))})
             result[section]=out
         return result
@@ -486,8 +551,7 @@ class ScheduleService:
             location=str(item.get("location") or "家里")[:80]
             try: energy=max(-12.0,min(12.0,float(item.get("energy_load",0))))
             except (TypeError,ValueError): energy=0
-            try: share=max(0,min(1,float(item.get("shareability",0.3))))
-            except (TypeError,ValueError): share=0.3
+            share=_shareability_number(item.get("shareability",0.3),0.3)
             cleaned.append({"start_minute":start,"end_minute":end,"kind":kind,"summary":summary,"location":location,"energy_load":energy,"shareability":share})
         # 排序后只向后推迟重叠节点，绝不把后段改回已经过去的时间。
         cleaned.sort(key=lambda x:x["start_minute"])
@@ -617,6 +681,10 @@ class ScheduleService:
                 + (f"{7 if self.config.schedule.detailed_schedule else 6}) 晚上必须包含一个写日记的节点："
                    "kind 用 rest 或 leisure，summary 明确含「写日记」（例如'23:00 在书桌前写今天的日记'），"
                    "时长 20~40 分钟。\n")
+                + "shareability 是 0~1 的连续小数，表示这段生活有多适合主动对外提起："
+                "独处/睡眠/私人事务 0.05~0.15，日常琐事与通勤 0.2~0.35，"
+                "普通的见闻与感受 0.4~0.6，当天值得一提的趣事/成果 0.65~0.85。"
+                "必须给小数，禁止 true/false，也不要省略该字段。\n"
                 + "返回JSON数组。字段必须是start,end,kind,summary,location,energy_load,shareability。"
                 "kind只能是meal/work/study/travel/leisure/sleep/nap/rest。")
         nodes=[]
@@ -636,6 +704,8 @@ class ScheduleService:
         def check(item:Any)->bool:
             reasons=[]
             if not self._validate(day,item,state):reasons.append("结构不合法")
+            share_problem=_shareability_problem(item)
+            if share_problem:reasons.append(share_problem)
             if self._template_copycat(day,weekend,item):reasons.append("与模板过于相似")
             if self._recent_day_overlap(now,item,recent_summaries):reasons.append("与近期活动重复")
             missing=self._fixed_content_missing(weekend,item)
@@ -731,12 +801,19 @@ class ScheduleService:
                 "休闲 -1~-3，出行 -2~-4；\n"
                 + ("6) 剩余时间里必须包含一个写日记的节点：kind 用 rest 或 leisure，summary 明确含「写日记」，"
                    "时长 20~40 分钟；\n" if diary_expected else "")
+                + "shareability 是 0~1 的连续小数，表示这段生活有多适合主动对外提起："
+                "独处/睡眠/私人事务 0.05~0.15，日常琐事与通勤 0.2~0.35，"
+                "普通的见闻与感受 0.4~0.6，当天值得一提的趣事/成果 0.65~0.85。"
+                "必须给小数，禁止 true/false，也不要省略该字段。\n"
                 + "返回JSON数组。字段必须是start,end,kind,summary,location,energy_load,shareability。"
                 "kind只能是meal/work/study/travel/leisure/sleep/nap/rest。")
         rejections: list[str] = []
         accepted: list[dict[str, Any]] = []
 
         def accept(item: Any) -> bool:
+            share_problem=_shareability_problem(item)
+            if share_problem:
+                rejections.append(share_problem); return False
             part=[n for n in self._validate(day,item,state,require_daily_minimum=False) if n["end_minute"]>start]
             if not part:
                 rejections.append("结构不合法"); return False
@@ -798,16 +875,21 @@ class ScheduleService:
         for node in due:
             if await self.store.get_scene(node["id"]): continue
             expires=datetime.combine(now.date(),datetime.min.time(),tzinfo=now.tzinfo)+timedelta(minutes=node["end_minute"])
-            fallback={"scene":node["summary"],"state_deltas":self._state_deltas(node),
-                      "opportunities":([{"topic":node["summary"],"motive":"想自然分享一点正在经历的生活","weight":node["shareability"],"privacy":"normal"}] if node["shareability"]>=0.35 else [])}
+            fallback={"scene":_SAFE_SCENES.get(str(node.get("kind") or ""),"正在做自己的事"),"state_deltas":self._state_deltas(node),
+                      "opportunities":[]}
             prompt=(f"把生活框架细化为具体但克制的场景。框架：{json.dumps(node,ensure_ascii=False)}\n"
                     f"人格：{self._personality or '自然、独立、有自己的生活'}\n"
                     f"当前精力{state.get('energy')}、饥饿{state.get('hunger')}、天气{weather_text}。\n"
                     "返回JSON对象：scene字符串和opportunities数组。机会字段topic,motive,weight。"
-                    "场景必须与人格身份一致（学生写在校场景，职场写工位场景），不要凭空制造重大事件，不要强行想用户。")
+                    "场景必须与人格身份一致（学生写在校场景，职场写工位场景）。\n"
+                    "场景只写麦麦自己的动作和眼前环境，不得替主人/用户编造经历、承诺、借还或共同事件；"
+                    "机会也只能来自麦麦自己的生活。想跟进用户的事，留给会话连续性，不要写进场景或机会。"
+                    "没有合适机会时 opportunities 返回空数组，不要为了分享而编造。"
+                    "同事、朋友等第三方可以出现在麦麦自己的生活里，但不得编造他们的发言或与用户的共同经历。")
             raw=await self._generate_with_retry(prompt,"你是日常场景细化器，只返回JSON对象。",fallback,
                 task_kind="scene_detail",request_type="scene_detail",
-                check=lambda item: isinstance(item,dict) and bool(str(item.get("scene") or "").strip()))
+                check=lambda item: isinstance(item,dict) and bool(str(item.get("scene") or "").strip())
+                and not _scene_has_user_claim(item))
             if not isinstance(raw,dict):
                 self.logger.warning("[MaiLife] 场景细化重试后仍不合格，使用兜底场景")
                 raw=fallback
@@ -816,11 +898,14 @@ class ScheduleService:
             opportunities=[]
             for idx,item in enumerate(raw.get("opportunities") or []):
                 if not isinstance(item,dict): continue
+                topic=str(item.get("topic") or "最近的生活")[:160]
+                motive=str(item.get("motive") or "想分享生活")[:240]
+                if _USER_CLAIM_RE.search(topic+" "+motive): continue
                 try: weight=max(0,min(1,float(item.get("weight",0.3))))
                 except (TypeError,ValueError): weight=0.3
-                op_id=hashlib.sha1(f"{node['id']}:{idx}:{item.get('topic','')}".encode()).hexdigest()[:20]
-                opportunities.append({"id":op_id,"topic":str(item.get("topic") or node["summary"])[:160],
-                    "motive":str(item.get("motive") or "想分享生活")[:240],"weight":weight,
+                op_id=hashlib.sha1(f"{node['id']}:{idx}:{topic}".encode()).hexdigest()[:20]
+                opportunities.append({"id":op_id,"topic":topic,
+                    "motive":motive,"weight":weight,
                     "privacy":"normal","expires_at":expires.timestamp()})
             await self.store.save_scene(node["id"],scene,deltas,opportunities)
 

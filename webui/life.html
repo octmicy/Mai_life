@@ -763,7 +763,7 @@
         <h2 class="ml-card-title">联网搜索历史与结果摘要审计 (最近 20 次)</h2>
         <span class="ml-badge">隐私词已清洗后外发</span>
       </div>
-      <div class="ml-table-wrap">
+      <div class="ml-table-wrap ml-scroll" id="digest-searches-wrap">
         <table class="ml-table">
           <thead>
             <tr>
@@ -846,11 +846,10 @@
       <div id="replan-log" class="ml-scroll" style="margin-top:10px;"></div>
     </div>
   </section>
-</div>
 
 <!-- 书籍导入模态（v1.27.0，#35）：前端解析 txt/epub → 预览确认 → 分块上传 -->
-<div id="book-import-overlay" class="ml-hidden" style="position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:20px;">
-  <div style="background:var(--ml-bg,#fff);border-radius:12px;max-width:640px;width:100%;max-height:90vh;overflow:auto;padding:22px;box-shadow:0 10px 40px rgba(0,0,0,0.3);">
+<div id="book-import-overlay" class="ml-hidden" style="position:absolute;inset:0;background:rgba(0,0,0,0.5);z-index:1000;display:flex;align-items:flex-start;justify-content:center;padding:20px;color:var(--ml-fg);">
+  <div style="background:var(--ml-surface,#fff);color:var(--ml-fg);border-radius:12px;max-width:640px;width:100%;max-height:min(640px,80vh);overflow:auto;padding:22px;box-shadow:0 10px 40px rgba(0,0,0,0.3);box-sizing:border-box;">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
       <h2 style="margin:0;font-size:18px;">导入书籍到书柜</h2>
       <button type="button" class="ml-btn" id="btn-import-close" style="padding:4px 12px;">关闭</button>
@@ -882,6 +881,7 @@
       </div>
     </div>
   </div>
+</div>
 </div>
 
 <script>
@@ -1498,18 +1498,31 @@
     } catch { return ''; }
   }
 
+  function positionImportModal() {
+    const overlay = document.getElementById('book-import-overlay');
+    const trigger = document.getElementById('btn-book-import');
+    if (!overlay || !trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const top = Math.max(20, rect.top + window.scrollY - 32);
+    overlay.style.paddingTop = `${top}px`;
+  }
   function openImportModal() {
     state.importParse = null; state.importId = '';
     document.getElementById('import-file-input').value = '';
     document.getElementById('import-parse-msg').textContent = '';
     document.getElementById('import-step-file').classList.remove('ml-hidden');
     document.getElementById('import-step-preview').classList.add('ml-hidden');
+    positionImportModal();
     document.getElementById('book-import-overlay').classList.remove('ml-hidden');
   }
   function closeImportModal() {
     document.getElementById('book-import-overlay').classList.add('ml-hidden');
     if (state.importId) { window.maibot.action('book_import_cancel', { import_id: state.importId }).catch(() => {}); state.importId = ''; }
   }
+  window.addEventListener('resize', () => {
+    const overlay = document.getElementById('book-import-overlay');
+    if (overlay && !overlay.classList.contains('ml-hidden')) positionImportModal();
+  }, { passive: true });
 
   async function onImportFile(file) {
     const msg = document.getElementById('import-parse-msg');
@@ -1672,7 +1685,7 @@
           <label><input type="checkbox" data-f="time_fixed" ${n.time_fixed ? 'checked' : ''}/> 固定时段</label>
           <label><input type="checkbox" data-f="content_fixed" ${n.content_fixed ? 'checked' : ''}/> 固定事项</label>
           <label>精力 <input type="number" class="ml-input" data-f="energy_load" value="${Number(n.energy_load || 0)}" step="0.5" style="width:68px;"/></label>
-          <label>分享度 <input type="number" class="ml-input" data-f="shareability" value="${Number(n.shareability || 0.3)}" step="0.05" min="0" max="1" style="width:68px;"/></label>
+          <label>分享度 <input type="number" class="ml-input" data-f="shareability" value="${Number(n.shareability ?? 0.3)}" step="0.05" min="0" max="1" style="width:68px;"/></label>
           <span style="flex:1;"></span>
           <button type="button" class="ml-btn" data-act="up" style="padding:2px 9px;">↑</button>
           <button type="button" class="ml-btn" data-act="down" style="padding:2px 9px;">↓</button>

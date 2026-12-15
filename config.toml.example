@@ -357,6 +357,10 @@ association_enabled = true
 association_threshold = 0.65
 proactive_share_enabled = true
 context_item_limit = 3
+# 同一用户同一条见闻的推荐冷却；0 表示不冷却。
+topic_recommend_cooldown_minutes = 360
+# 主动任务确认发送成功后的更长冷却；0 表示不延长。
+topic_shared_cooldown_minutes = 1440
 
 # 新闻阅读：按兴趣低频读取（走宿主联网）。
 news_enabled = false

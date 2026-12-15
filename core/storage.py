@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 # 长期运行记录（互动、主动事件、契机、转述候选/事件、跳过统计）的保留天数。
 # 这些表没有过期字段驱动的外部清理，超期行必须在 cleanup_runtime_records 中删除，
 # 否则只会无限增长；pending 与在途行永远保留，避免打断正在结算的引用。
@@ -26,6 +26,11 @@ MOOD_EVENT_RULES = {
 }
 # 心情事件与状态快照的保留天数：这是动力学分析的数据源，比运行记录保留更久。
 STATE_HISTORY_RETENTION_DAYS = 180
+
+
+def topic_key(value: Any) -> str:
+    """话题去重键：折叠所有空白并转小写；调用方与存储层必须共用。"""
+    return " ".join(str(value or "").split()).lower()
 
 
 class FrameworkHistoryChanged(Exception):
@@ -358,6 +363,14 @@ class LifeStore:
               expires_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_exploration_time ON exploration_notes(created_at);
+            CREATE TABLE IF NOT EXISTS information_topic_state(
+              user_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_id TEXT NOT NULL,
+              recommended_at REAL NOT NULL DEFAULT 0, shared_at REAL NOT NULL DEFAULT 0,
+              cooldown_until REAL NOT NULL DEFAULT 0,
+              PRIMARY KEY(user_id,source_kind,source_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_information_topic_cooldown
+              ON information_topic_state(user_id,cooldown_until);
             CREATE TABLE IF NOT EXISTS information_source_runtime(
               source_key TEXT PRIMARY KEY, last_attempt_at REAL NOT NULL DEFAULT 0,
               last_success_at REAL NOT NULL DEFAULT 0, failure_count INTEGER NOT NULL DEFAULT 0,
@@ -557,6 +570,8 @@ class LifeStore:
             self._migrate_to_v13()
         if version < 14:
             self._migrate_to_v14()
+        if version < 15:
+            self._migrate_to_v15()
         self.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",(str(SCHEMA_VERSION),))
         now = time.time()
         self.conn.execute(
@@ -650,6 +665,22 @@ class LifeStore:
     def _migrate_to_v14(self) -> None:
         """v14 为睡眠相位增加睡前推迟点；幂等补列，不改动任何旧数据（含书柜）。"""
         self._ensure_column("sleep_runtime","sleep_defer_until","REAL NOT NULL DEFAULT 0")
+
+    def _migrate_to_v15(self) -> None:
+        """v15 新增见闻推荐/分享冷却状态；只幂等建表，不改动任何旧数据。"""
+        with self._tx() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS information_topic_state(
+                  user_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_id TEXT NOT NULL,
+                  recommended_at REAL NOT NULL DEFAULT 0, shared_at REAL NOT NULL DEFAULT 0,
+                  cooldown_until REAL NOT NULL DEFAULT 0,
+                  PRIMARY KEY(user_id,source_kind,source_id)
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_information_topic_cooldown "
+                "ON information_topic_state(user_id,cooldown_until)"
+            )
 
     def _ensure_column(self, table: str, column: str, declaration: str) -> None:
         """幂等补充 SQLite 列，避免测试阶段升级时覆盖已有生活数据。"""
@@ -1267,18 +1298,19 @@ class LifeStore:
     async def recent_topic_delivered(self, user_id: str, topic: str, since: float) -> bool:
         """Issue #19 去重：该用户在 since 之后是否已投递过同 topic 的机会（不论 Planner 判定结果）。
 
-        Issue #30：调用方传入的 topic 已 lower()，SQL 侧用 lower(o.topic) 对齐——
-        SQLite 内置 lower() 只折叠 ASCII（与 Python .lower() 在 ASCII 范围一致），
-        中文 topic 无大小写不受影响。
+        Issue #45：历史标题可能保留连续空白，不能只靠 SQL lower() 比较；两侧统一走
+        topic_key()，兼容升级前写入的旧记录。
         """
+        key=topic_key(topic)
+        if not key:return False
         async with self._lock:
-            row=self.conn.execute(
-                """SELECT 1 FROM proactive_events e
+            rows=self.conn.execute(
+                """SELECT o.topic FROM proactive_events e
                 JOIN proactive_opportunities o ON o.id=e.opportunity_id
-                WHERE e.user_id=? AND lower(o.topic)=? AND e.created_at>? LIMIT 1""",
-                (user_id,topic,float(since)),
-            ).fetchone()
-            return row is not None
+                WHERE e.user_id=? AND e.created_at>?""",
+                (user_id,float(since)),
+            ).fetchall()
+            return any(topic_key(row[0])==key for row in rows)
 
     async def last_proactive_attempt(self) -> dict[str, Any]:
         """最近一次主动投递事件（任意状态）；无则空字典。供沉默退避计算。"""
@@ -2580,6 +2612,91 @@ class LifeStore:
                 result.append(item)
             return result
 
+    async def information_topic_cooldowns(self, user_id: str, now: float) -> set[tuple[str,str]]:
+        """返回该用户在 now 时刻仍处于冷却的 (source_kind, source_id)。"""
+        if not str(user_id or ""):return set()
+        async with self._lock:
+            rows=self.conn.execute(
+                """SELECT source_kind,source_id FROM information_topic_state
+                WHERE user_id=? AND cooldown_until>?""",
+                (str(user_id),float(now)),
+            ).fetchall()
+            return {(str(row[0]),str(row[1])) for row in rows}
+
+    async def mark_information_topic_recommended(
+        self, user_id: str, source_kind: str, source_id: str, now: float, cooldown_seconds: float
+    ) -> None:
+        """记录一次提示词推荐；只写推荐时间和冷却，不改变 shared_at。"""
+        if not str(user_id or "") or not str(source_id or ""):return
+        until=float(now)+max(0.0,float(cooldown_seconds))
+        async with self._lock:
+            self.conn.execute(
+                """INSERT INTO information_topic_state
+                (user_id,source_kind,source_id,recommended_at,cooldown_until)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id,source_kind,source_id) DO UPDATE SET
+                  recommended_at=excluded.recommended_at,
+                  cooldown_until=MAX(information_topic_state.cooldown_until,excluded.cooldown_until)""",
+                (str(user_id),str(source_kind),str(source_id),float(now),until),
+            )
+            self.conn.commit()
+
+    async def mark_information_topic_shared(
+        self, user_id: str, source_kind: str, source_id: str, now: float, cooldown_seconds: float
+    ) -> None:
+        """记录一次已确认的主动分享；延长冷却但不覆盖更长的旧冷却。"""
+        if not str(user_id or "") or not str(source_id or ""):return
+        until=float(now)+max(0.0,float(cooldown_seconds))
+        async with self._lock:
+            self.conn.execute(
+                """INSERT INTO information_topic_state
+                (user_id,source_kind,source_id,shared_at,cooldown_until)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id,source_kind,source_id) DO UPDATE SET
+                  shared_at=excluded.shared_at,
+                  cooldown_until=MAX(information_topic_state.cooldown_until,excluded.cooldown_until)""",
+                (str(user_id),str(source_kind),str(source_id),float(now),until),
+            )
+            self.conn.commit()
+
+    async def mark_information_topic_shared_for_event(
+        self, event_id: str, now: float, cooldown_seconds: float
+    ) -> bool:
+        """按 proactive_event -> opportunity -> note/news 反查并记分享；找不到返回 False。"""
+        if not str(event_id or ""):return False
+        until=float(now)+max(0.0,float(cooldown_seconds))
+        async with self._lock:
+            row=self.conn.execute(
+                """SELECT e.user_id,o.id FROM proactive_events e
+                JOIN proactive_opportunities o ON o.id=e.opportunity_id
+                WHERE e.id=?""",(str(event_id),)
+            ).fetchone()
+            if not row or not str(row[1] or ""):return False
+            user_id=str(row[0]); opportunity_id=str(row[1])
+            note=self.conn.execute(
+                "SELECT id FROM exploration_notes WHERE opportunity_id=? LIMIT 1",(opportunity_id,)
+            ).fetchone()
+            news=self.conn.execute(
+                "SELECT id FROM news_items WHERE opportunity_id=? LIMIT 1",(opportunity_id,)
+            ).fetchone()
+            if note:
+                source_kind,source_id="exploration",str(note[0])
+            elif news:
+                source_kind,source_id="news",str(news[0])
+            else:
+                return False
+            self.conn.execute(
+                """INSERT INTO information_topic_state
+                (user_id,source_kind,source_id,shared_at,cooldown_until)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id,source_kind,source_id) DO UPDATE SET
+                  shared_at=excluded.shared_at,
+                  cooldown_until=MAX(information_topic_state.cooldown_until,excluded.cooldown_until)""",
+                (user_id,source_kind,source_id,float(now),until),
+            )
+            self.conn.commit()
+            return True
+
     async def get_information_source_runtime(self, source_key: str) -> dict[str, Any]:
         async with self._lock:
             row=self.conn.execute(
@@ -2752,6 +2869,7 @@ class LifeStore:
             with self._tx() as conn:
                 conn.execute("DELETE FROM news_items WHERE expires_at<=?",(now,))
                 conn.execute("DELETE FROM exploration_notes WHERE expires_at<=?",(now,))
+                conn.execute("DELETE FROM information_topic_state WHERE cooldown_until<?",(now-30*86400,))
                 conn.execute("DELETE FROM search_api_events WHERE created_at<=?",(now-90*86400,))
                 conn.execute("DELETE FROM search_history WHERE expires_at<=?",(now,))
 

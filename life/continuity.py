@@ -31,6 +31,8 @@ class ContinuityService:
             +"\n".join(f"- {str(item)[:240]}" for item in recent)+
             "\n请只返回JSON：{\"intent\":\"当前主要意图\",\"unresolved_topics\":[\"最多5个尚未结束的话题\"]}。"
             "已自然结束、纯寒暄或无法确认的话题不要保留。"
+            "用户只是在询问某事是否发生、或明确否认时，不要保留该话题；"
+            "只有用户确认、明确承诺，或双方已经实际发生的事，才可作为未完话题。"
         )
         result=await self.llm.generate_json_retry(
             prompt,"你只整理会话连续性元数据，不回答用户消息。",{},max_tokens=0,

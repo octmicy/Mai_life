@@ -236,17 +236,45 @@ class InformationService:
         )
         return str(result.get("summary") or fallback)[:5000] if isinstance(result,dict) else fallback
 
-    async def context(self,now:Any)->dict[str,Any]:
+    async def context(self,now:Any,user_id:str="")->dict[str,Any]:
         limit=int(self.config.network.context_item_limit)
-        if not self.config.network.enabled or limit<=0:return {"news":[],"explorations":[]}
+        if not self.config.network.enabled or limit<=0:
+            return {"news":[],"explorations":[],"topic_candidates":{"news":[],"explorations":[]},"topic_pick":None}
         # 被动上下文阈值跟随“自我关联阈值”配置，但封顶 0.5，避免低门槛把弱关联内容塞进 Prompt。
         threshold=min(float(self.config.network.association_threshold),0.5)
         news=[item for item in await self.store.recent_news_items(now.timestamp(),limit*2,associated_only=True)
               if float(item.get("relevance_score") or 0)>=threshold][:limit]
         notes=[item for item in await self.store.recent_exploration_notes(now.timestamp(),limit*2)
                if float(item.get("relevance_score") or 0)>=threshold][:limit]
-        return {"news":[{"title":item["title"],"summary":item["summary"],"score":item["relevance_score"]} for item in news],
-                "explorations":[{"topic":item["topic"],"summary":item["summary"],"score":item["relevance_score"]} for item in notes]}
+        news_all=[{"id":str(item.get("id") or ""),"source_kind":"news","title":item["title"],
+                   "summary":item["summary"],"score":item["relevance_score"],
+                   "created_at":float(item.get("fetched_at") or 0)} for item in news]
+        notes_all=[{"id":str(item.get("id") or ""),"source_kind":"exploration","topic":item["topic"],
+                    "summary":item["summary"],"score":item["relevance_score"],
+                    "created_at":float(item.get("created_at") or 0)} for item in notes]
+        blocked=await self.store.information_topic_cooldowns(user_id,now.timestamp()) if user_id else set()
+        all_candidates=[*news_all,*notes_all]
+        top=max(all_candidates,key=lambda item:(float(item.get("score") or 0),float(item.get("created_at") or 0)),default=None)
+        top_blocked=bool(top and top.get("id") and (top["source_kind"],top["id"]) in blocked)
+        if top_blocked:
+            # 第一名在冷却中时允许整块不推荐，避免第二名自动顶上并形成新的连续占位。
+            news_candidates=[]; notes_candidates=[]
+        else:
+            news_candidates=[item for item in news_all if (item["source_kind"],item["id"]) not in blocked]
+            notes_candidates=[item for item in notes_all if (item["source_kind"],item["id"]) not in blocked]
+        topic_pick=None
+        if user_id and not top_blocked and top and top.get("id") and float(top.get("score") or 0)>=0.6:
+            chosen=top
+            title=str(chosen.get("title") or chosen.get("topic") or "")
+            topic_pick={"source_kind":chosen["source_kind"],"source_id":chosen["id"],
+                        "title":title[:160],"score":float(chosen.get("score") or 0)}
+            cooldown=max(0,int(getattr(self.config.network,"topic_recommend_cooldown_minutes",360)))*60
+            await self.store.mark_information_topic_recommended(
+                user_id,chosen["source_kind"],chosen["id"],now.timestamp(),cooldown)
+            self.logger.debug(f"[MaiLife] 见闻推荐冷却记录 user={user_id} kind={chosen['source_kind']} id={chosen['id']}")
+        return {"news":news_all,"explorations":notes_all,
+                "topic_candidates":{"news":news_candidates,"explorations":notes_candidates},
+                "topic_pick":topic_pick}
 
     async def status(self,now:Any)->dict[str,Any]:
         return {"enabled":bool(self.config.network.enabled),"news_enabled":bool(self.config.network.news_enabled),

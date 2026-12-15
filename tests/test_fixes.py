@@ -125,7 +125,7 @@ class StorageFixTests(unittest.IsolatedAsyncioTestCase):
         await reopened.initialize()
         try:
             self.assertEqual(reopened.conn.execute(
-                "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "14")
+                "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "15")
             # 旧数据完整保留：用户、日记、书柜、旧状态值。
             self.assertAlmostEqual((await reopened.get_user("1"))["temperature"], 66.0)
             self.assertEqual(len(await reopened.list_diaries(7)), 1)
@@ -2898,7 +2898,7 @@ class V1146SchemaTests(unittest.IsolatedAsyncioTestCase):
                 columns = {row[1] for row in store.conn.execute("PRAGMA table_info(sleep_runtime)")}
                 self.assertIn("sleep_defer_until", columns)
                 self.assertEqual(store.conn.execute(
-                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "14")
+                    "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "15")
             finally:
                 await store.close()
         finally:
@@ -4930,6 +4930,7 @@ class V11412WebuiConfigSummaryTests(unittest.IsolatedAsyncioTestCase):
                                                 "history_retention_days",
                                                 "association_enabled", "association_threshold",
                                                 "proactive_share_enabled", "context_item_limit",
+                                                "topic_recommend_cooldown_minutes", "topic_shared_cooldown_minutes",
                                                 "news_enabled", "news_daily_max",
                                                 "search_enabled", "search_daily_max"})
         self.assertEqual(set(data["creation"]), {"enabled", "plaintext_storage_acknowledged",

@@ -588,7 +588,7 @@ class CreationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again["status"],"archived"); self.assertEqual(again["document_id"],"work-old")
         self.assertEqual(again.get("chapter"),2)
 
-    def test_schema_v9(self):self.assertEqual(SCHEMA_VERSION,14)
+    def test_schema_v15(self):self.assertEqual(SCHEMA_VERSION,15)
 
 
 if __name__=="__main__":unittest.main()

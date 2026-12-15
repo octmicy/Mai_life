@@ -349,10 +349,10 @@ class V1280ReplanRemainingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_result_outside_the_window_is_fitted_to_it(self):
         service, _ = await self._service(replan_returns=[
-            {"start": "15:30", "end": "16:30", "kind": "leisure", "summary": "陪主人窝在客厅聊天"},
-            {"start": "16:40", "end": "17:30", "kind": "rest", "summary": "靠着沙发听歌放空"},
+            {"start": "15:30", "end": "16:30", "kind": "leisure", "summary": "陪主人窝在客厅聊天", "location": "客厅", "energy_load": -2, "shareability": 0.3},
+            {"start": "16:40", "end": "17:30", "kind": "rest", "summary": "靠着沙发听歌放空", "location": "客厅", "energy_load": 1, "shareability": 0.1},
             *_REPLAN_FROM_16[2:5],
-            {"start": "23:00", "end": "23:40", "kind": "sleep", "summary": "道过晚安后睡觉"},
+            {"start": "23:00", "end": "23:40", "kind": "sleep", "summary": "道过晚安后睡觉", "location": "卧室", "energy_load": 1, "shareability": 0.05},
         ])
         await self._seed_day(service)
         result = await self._replan(service)
@@ -364,7 +364,7 @@ class V1280ReplanRemainingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_result_starting_slightly_late_is_pulled_back_to_now(self):
         service, _ = await self._service(replan_returns=[
-            {"start": "16:10", "end": "17:30", "kind": "leisure", "summary": "陪主人窝在客厅聊天"},
+            {"start": "16:10", "end": "17:30", "kind": "leisure", "summary": "陪主人窝在客厅聊天", "location": "客厅", "energy_load": -2, "shareability": 0.3},
             *_REPLAN_FROM_16[1:]])
         await self._seed_day(service)
         result = await self._replan(service)
@@ -374,8 +374,8 @@ class V1280ReplanRemainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["start_minute"], first["end_minute"]), (960, 1050))
 
     async def test_result_ignoring_the_start_or_bedtime_is_rejected(self):
-        late = [{"start": "17:00", "end": "18:00", "kind": "leisure", "summary": "陪主人窝在客厅聊天"}, *_REPLAN_FROM_16[2:]]
-        sleepless = [*_REPLAN_FROM_16[:5], {"start": "23:00", "end": "24:00", "kind": "leisure", "summary": "熬夜刷手机"}]
+        late = [{"start": "17:00", "end": "18:00", "kind": "leisure", "summary": "陪主人窝在客厅聊天", "location": "客厅", "energy_load": -2, "shareability": 0.3}, *_REPLAN_FROM_16[2:]]
+        sleepless = [*_REPLAN_FROM_16[:5], {"start": "23:00", "end": "24:00", "kind": "leisure", "summary": "熬夜刷手机", "location": "客厅", "energy_load": -2, "shareability": 0.3}]
         for label, nodes, needle in (("没按起点安排", late, "重排时间"), ("没有以睡眠收尾", sleepless, "睡眠")):
             with self.subTest(case=label):
                 service, llm = await self._service(replan_returns=nodes)
@@ -398,7 +398,7 @@ class V1280ReplanRemainingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_time_fixed_nodes_are_reinjected(self):
         service, _ = await self._service(replan_returns=[
-            {"start": "16:00", "end": "18:00", "kind": "leisure", "summary": "陪主人窝在客厅聊天"},
+            {"start": "16:00", "end": "18:00", "kind": "leisure", "summary": "陪主人窝在客厅聊天", "location": "客厅", "energy_load": -2, "shareability": 0.3},
             *_REPLAN_FROM_16[2:]])
         # 模板两个分区都必须合法，否则整份模板被弃用、固定时段也就不会注入。
         fixed = {"start": "17:00", "end": "17:30", "kind": "travel", "summary": "去校门口接妹妹放学",

@@ -49,7 +49,7 @@ class ContractTests(unittest.TestCase):
         root=Path(__file__).parents[1]
         manifest=json.loads((root/"_manifest.json").read_text(encoding="utf-8-sig"))
         requirements=(root/"requirements.txt").read_text(encoding="utf-8")
-        self.assertEqual(manifest["version"],"1.28.0")
+        self.assertEqual(manifest["version"],"1.29.0")
         # v1.24.0 联网全面走宿主统一服务：声明 web.search/web.fetch 能力，不再依赖 Playwright。
         self.assertIn("web.search",manifest["capabilities"])
         self.assertIn("web.fetch",manifest["capabilities"])
@@ -60,7 +60,7 @@ class ContractTests(unittest.TestCase):
         from Mai_life.config import PLUGIN_VERSION
         from Mai_life.information.http_client import _USER_AGENT
         root=Path(__file__).parents[1]
-        self.assertEqual(PLUGIN_VERSION,"1.28.0")
+        self.assertEqual(PLUGIN_VERSION,"1.29.0")
         self.assertIn(f"Mai_life/{PLUGIN_VERSION}",_USER_AGENT)
         self.assertNotIn("1.9.2",_USER_AGENT)
         # 管理概览与入口的显示版本必须统一为当前版本号，不允许残留旧版本号。
@@ -524,6 +524,7 @@ class WebuiApiContractTests(unittest.IsolatedAsyncioTestCase):
                                                "history_enabled","history_retention_days",
                                                "association_enabled","association_threshold",
                                                "proactive_share_enabled","context_item_limit",
+                                               "topic_recommend_cooldown_minutes","topic_shared_cooldown_minutes",
                                                "news_enabled","news_daily_max","search_enabled","search_daily_max"})
         # 布尔一律翻成「开启/关闭」，不出现裸布尔；数值型参数与 version 不参与该检查。
         switch_fields={"linkage":{"drawpic_enabled","drawpic_detected",

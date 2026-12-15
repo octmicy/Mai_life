@@ -1,4 +1,4 @@
-"""Mai_life v1.28.0 插件入口。"""
+"""Mai_life v1.29.0 插件入口。"""
 from __future__ import annotations
 
 from datetime import date,datetime,timedelta,timezone
@@ -1669,7 +1669,7 @@ class MaiLifePlugin(MaiBotPlugin):
                 "memory":await self._cached_block("memory",user["user_id"],now,
                                                   self._memory.context_for_user,user,now),
                 "information":await self._cached_block("information",user["user_id"],now,
-                                                       self._information.context,now),
+                                                       self._information.context,now,user["user_id"]),
                 "bookshelf":await self._cached_block("bookshelf",user["user_id"],now,
                                                      self._bookshelf.context_for_user,user),
                 "dream":await self._cached_block("dream","",now,self._store.latest_dream),
@@ -2078,6 +2078,8 @@ class MaiLifePlugin(MaiBotPlugin):
         # 即使发送期间刚好热禁用了社交模块，也必须收口已经进入 sending 的候选。
         if self._relay:await self._relay.confirm_after_send(message,sent)
         session=str(message.get("session_id") or ""); anchor=str(kwargs.get("reply_message_id") or "")
+        # 见闻推荐块的选中项按轮缓存；平台发送结果回来后失效，下一轮重新按冷却选择。
+        self._payload_cache.invalidate("information")
         # Issue #24：回复成功发送后，幂等确认本轮已注入的休息积压（失败/抑制保留补读资格）。
         pending_backlog_ids=(self._session_runtime.get(session) or {}).get("backlog_ids") or []
         if sent and pending_backlog_ids and self._store:
@@ -2130,6 +2132,11 @@ class MaiLifePlugin(MaiBotPlugin):
                         self._get_logger().info(f"[MaiLife] 主动发送重复确认，此前已结算 session={session} event={settle_event or '-'}")
                     else:
                         self._get_logger().warning(f"[MaiLife] 主动发送结算未命中 session={session} event={settle_event or '-'} host_task={settle_host or '-'}")
+                if settle_event:
+                    shared=await self._store.mark_information_topic_shared_for_event(
+                        settle_event,now.timestamp(),
+                        max(0,int(getattr(self.config.network,"topic_shared_cooldown_minutes",1440)))*60)
+                    if shared:self._get_logger().info(f"[MaiLife] 见闻分享冷却已记录 session={session} event={settle_event}")
                 await self._record_mood_event("proactive_reply")
         if not confirmation and not proactive_pending:
             # 无锚点发送无法安全归因；不能因此误叫醒正在休息的麦麦。
@@ -3633,6 +3640,8 @@ class MaiLifePlugin(MaiBotPlugin):
                                "association_threshold":round(float(cfg.network.association_threshold),2),
                                "proactive_share_enabled":_switch(cfg.network.proactive_share_enabled),
                                "context_item_limit":int(cfg.network.context_item_limit),
+                               "topic_recommend_cooldown_minutes":int(cfg.network.topic_recommend_cooldown_minutes),
+                               "topic_shared_cooldown_minutes":int(cfg.network.topic_shared_cooldown_minutes),
                                "news_enabled":_switch(cfg.network.news_enabled),
                                "news_daily_max":int(cfg.network.news_daily_max),
                                "search_enabled":_switch(cfg.network.search_enabled),

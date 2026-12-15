@@ -308,7 +308,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         reopened=LifeStore(data_dir); await reopened.initialize()
         try:
             self.assertEqual(reopened.conn.execute(
-                "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"14")
+                "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"15")
             # 新表可用且为空。
             self.assertEqual(reopened.conn.execute("SELECT COUNT(*) FROM mood_events").fetchone()[0],0)
             self.assertEqual(reopened.conn.execute("SELECT COUNT(*) FROM state_snapshots").fetchone()[0],0)
@@ -436,7 +436,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         upgraded=LifeStore(other.name); await upgraded.initialize()
         backups=list(Path(other.name).glob("mai_life.incompatible.*.db"))
         self.assertEqual(len(backups),1)
-        self.assertEqual(upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"14")
+        self.assertEqual(upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"15")
         await upgraded.close(); other.cleanup()
 
     async def test_corrupt_database_is_closed_preserved_and_rebuilt(self):
@@ -444,7 +444,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
         path.write_bytes(b"not-a-sqlite-database")
         upgraded=LifeStore(other.name); await upgraded.initialize()
         self.assertEqual(len(list(Path(other.name).glob("mai_life.corrupt.*.db"))),1)
-        self.assertEqual(upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"14")
+        self.assertEqual(upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"15")
         await upgraded.close(); other.cleanup()
 
     async def test_v8_to_v9_drops_skills_aliases_and_converts_legacy_quota(self):
@@ -494,7 +494,7 @@ class StoreTests(unittest.IsolatedAsyncioTestCase):
                 conn.commit(); conn.close()
                 upgraded=LifeStore(other.name); await upgraded.initialize()
                 self.assertEqual(
-                    upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"14")
+                    upgraded.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],"15")
                 self.assertEqual([],list(Path(other.name).glob("mai_life.incompatible.*.db")))
                 user=await upgraded.get_user("10086")
                 self.assertEqual(user["display_name"],"升级前昵称"); self.assertEqual(user["temperature"],66.5)
@@ -704,19 +704,19 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
             past=(now-timedelta(days=offset)).date().isoformat()
             await self.store.replace_framework(past,self.service._validate(past,past_nodes))
         repeated=[
-            {"start":"00:00","end":"08:00","kind":"sleep","summary":"睡觉","location":"卧室"},
-            {"start":"08:00","end":"09:00","kind":"meal","summary":"吃早餐","location":"家"},
-            {"start":"12:00","end":"13:00","kind":"meal","summary":"吃午饭","location":"家"},
-            {"start":"14:00","end":"16:00","kind":"leisure","summary":"拼完上次的拼图","location":"家"},
-            {"start":"19:00","end":"21:00","kind":"leisure","summary":"扫描旧照片归档","location":"家"},
-            {"start":"23:00","end":"24:00","kind":"sleep","summary":"准备睡觉","location":"卧室"}]
+            {"start":"00:00","end":"08:00","kind":"sleep","summary":"睡觉","location":"卧室","shareability":0.05},
+            {"start":"08:00","end":"09:00","kind":"meal","summary":"吃早餐","location":"家","shareability":0.25},
+            {"start":"12:00","end":"13:00","kind":"meal","summary":"吃午饭","location":"家","shareability":0.4},
+            {"start":"14:00","end":"16:00","kind":"leisure","summary":"拼完上次的拼图","location":"家","shareability":0.3},
+            {"start":"19:00","end":"21:00","kind":"leisure","summary":"扫描旧照片归档","location":"家","shareability":0.5},
+            {"start":"23:00","end":"24:00","kind":"sleep","summary":"准备睡觉","location":"卧室","shareability":0.05}]
         fresh=[
-            {"start":"00:00","end":"08:00","kind":"sleep","summary":"睡觉","location":"卧室"},
-            {"start":"08:00","end":"09:00","kind":"meal","summary":"吃早餐","location":"家"},
-            {"start":"12:00","end":"13:00","kind":"meal","summary":"吃午饭","location":"家"},
-            {"start":"14:00","end":"16:00","kind":"leisure","summary":"给绿植换盆","location":"阳台"},
-            {"start":"19:00","end":"21:00","kind":"leisure","summary":"整理旅行照片","location":"家"},
-            {"start":"23:00","end":"24:00","kind":"sleep","summary":"准备睡觉","location":"卧室"}]
+            {"start":"00:00","end":"08:00","kind":"sleep","summary":"睡觉","location":"卧室","shareability":0.05},
+            {"start":"08:00","end":"09:00","kind":"meal","summary":"吃早餐","location":"家","shareability":0.25},
+            {"start":"12:00","end":"13:00","kind":"meal","summary":"吃午饭","location":"家","shareability":0.4},
+            {"start":"14:00","end":"16:00","kind":"leisure","summary":"给绿植换盆","location":"阳台","shareability":0.3},
+            {"start":"19:00","end":"21:00","kind":"leisure","summary":"整理旅行照片","location":"家","shareability":0.5},
+            {"start":"23:00","end":"24:00","kind":"sleep","summary":"准备睡觉","location":"卧室","shareability":0.05}]
         llm=SwitchingLLM([repeated,fresh])
         service=ScheduleService(self.store,self.config,llm,str(Path(__file__).parents[1]),DummyLogger())
         service.retry_backoff=(0.0,0.0)

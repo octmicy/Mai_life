@@ -102,8 +102,9 @@ class PromptBuilder:
         低分素材由 Replyer 侧按话题相关性自行取用。
         """
         data=information or {}
-        news=data.get("news") if isinstance(data.get("news"),list) else []
-        notes=data.get("explorations") if isinstance(data.get("explorations"),list) else []
+        source=data.get("topic_candidates") if isinstance(data.get("topic_candidates"),dict) else data
+        news=source.get("news") if isinstance(source.get("news"),list) else []
+        notes=source.get("explorations") if isinstance(source.get("explorations"),list) else []
         ranked:list[tuple[float,str,dict[str,Any]]]=[]
         for item in news:
             if isinstance(item,dict) and item.get("title"):
@@ -113,6 +114,13 @@ class PromptBuilder:
                 ranked.append((float(item.get("score") or 0),"exploration",item))
         if not ranked:return ""
         ranked.sort(key=lambda entry:entry[0],reverse=True)
+        pick=data.get("topic_pick") if isinstance(data.get("topic_pick"),dict) else {}
+        pick_kind=str(pick.get("source_kind") or ""); pick_id=str(pick.get("source_id") or "")
+        if pick_kind and pick_id:
+            for index,entry in enumerate(ranked):
+                item=entry[2]
+                if str(item.get("source_kind") or entry[1])==pick_kind and str(item.get("id") or "")==pick_id:
+                    ranked.insert(0,ranked.pop(index)); break
         def lead_of(kind:str,item:dict[str,Any])->str:
             title=str(item.get("title") or item.get("topic") or "")
             summary=_safe(str(item.get("summary") or ""),300)

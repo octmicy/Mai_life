@@ -241,7 +241,8 @@ class V1280QueuedReplanTests(unittest.IsolatedAsyncioTestCase):
 
 # ==================== 2. WebUI 页面高度上限（面板 30000px 硬上限） ====================
 
-_SCROLLED = ("digest-news-box", "digest-explorations-box", "tpl-node-list", "dreams-table-wrap")
+_SCROLLED = ("digest-news-box", "digest-explorations-box", "tpl-node-list", "dreams-table-wrap",
+             "digest-searches-wrap")
 
 
 def _life_html() -> str:

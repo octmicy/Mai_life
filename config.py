@@ -12,7 +12,7 @@ import re
 from maibot_sdk import Field, PluginConfigBase
 from pydantic import ValidationInfo, field_validator, model_validator
 
-PLUGIN_VERSION = "1.28.0"
+PLUGIN_VERSION = "1.29.0"
 CONFIG_SCHEMA_VERSION = "1.13.0"
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 # v1.28.0（#38）：主人消息里出现这些词，才进入「要不要重排今天剩余安排」的模型判定。
@@ -634,6 +634,12 @@ class NetworkSettings(PluginConfigBase):
         "允许搜索的日程类型","只在空档、休息或按配置允许的出行段探索。",20,label_en="Search Allowed Schedules",hint_en="Search only during configured free schedule segments.",enum_labels={"leisure":"闲暇","rest":"休息","travel":"出行"}))
     search_note_retention_days: int = Field(default=30,ge=1,le=365,description="探索笔记保留天数。",json_schema_extra=_ui(
         "探索笔记保留天数","过期笔记自动清理。",21,label_en="Exploration Note Retention",hint_en="Expired exploration notes are removed automatically."))
+    topic_recommend_cooldown_minutes: int = Field(default=360,ge=0,le=10080,description="同一见闻两次主动推荐的冷却分钟数。",json_schema_extra=_ui(
+        "见闻推荐冷却（分钟）","同一用户同一条见闻进入「最近想聊」后，冷却期内不再主动推荐；0 表示不冷却。",22,
+        label_en="Discovery Recommendation Cooldown (minutes)",hint_en="A note recommended to the same user is skipped for this long; zero disables the cooldown."))
+    topic_shared_cooldown_minutes: int = Field(default=1440,ge=0,le=43200,description="主动分享确认后的见闻冷却分钟数。",json_schema_extra=_ui(
+        "见闻分享冷却（分钟）","主动任务经宿主确认发送成功后，用更长冷却避免同一见闻反复出现；0 表示不延长。",23,
+        label_en="Discovery Share Cooldown (minutes)",hint_en="After a proactive share is confirmed sent, keep the note out of recommendations for this long; zero disables it."))
 
 
 class RestGateSettings(PluginConfigBase):

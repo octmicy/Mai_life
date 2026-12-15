@@ -121,9 +121,9 @@ class ProactiveEngine:
                     # Issue #19：topic 去重窗口——同一用户相同主题的机会只投递一次。
                     dedup_hours=max(0.0,float(getattr(cfg,"dedup_hours",6) or 0))
                     if dedup_hours>0:
-                        topic_key=" ".join(str(opportunity.get("topic") or "").split()).lower()
-                        if topic_key and await self.store.recent_topic_delivered(
-                                user_id,topic_key,now.timestamp()-dedup_hours*3600):
+                        raw_topic=str(opportunity.get("topic") or "")
+                        if raw_topic and await self.store.recent_topic_delivered(
+                                user_id,raw_topic,now.timestamp()-dedup_hours*3600):
                             await self.store.record_proactive_skip(user_id,"topic_dedup",now.timestamp(),day=day)
                             continue
                     candidates.append((score,user,opportunity)); added=True
